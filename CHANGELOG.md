@@ -6,7 +6,7 @@ All notable changes to **LlamaDB** are documented in this file.
 ### Added
 - **`ANALYZE;` / `ANALYZE <table>;`:** Reports live storage statistics (`table_name`, `live_rows`, `dead_rows`, `index_root_page`) straight from the B+Tree leaf chain and heap pages.
 - **`SECURITY.md`:** Added operator-grade security policy documenting controls, known limitations, hardening checklist, and responsible disclosure.
-- **Official `psql \dt` support:** Handles `pg_catalog.pg_class` + `pg_catalog.pg_namespace` introspection directly from the live catalog.
+- **Official `psql \dt`, `\l`, `\du` support:** Handles `pg_catalog.pg_class` + `pg_catalog.pg_namespace`, `pg_catalog.pg_database`, and `pg_catalog.pg_roles` directly from the live catalog.
 - **`SHOW INDEXES;`:** Lists active tables with their persistent 300-way B+Tree index name and `root_page`.
 - **Built-in logical backup & restore (`DUMP;` / `DUMP <table>;`):** Emits re-runnable `CREATE TABLE` + `INSERT` SQL with `''` quote escaping, `NULL`, `INT`, `TEXT`, and `BOOL`.
 - **PostgreSQL ecosystem compatibility:** Added `information_schema.columns`, `information_schema.tables`, `pg_catalog.pg_tables`, `current_database()`, `current_schema()`, `current_user`, `SHOW server_version/server_encoding/client_encoding/transaction_isolation/search_path/standard_conforming_strings`, `RESET ALL`, `DISCARD ALL`, and DDL type aliases (`INT4`, `INT8`, `SMALLINT`, `CHAR`, `UUID`, `TIMESTAMP`, `TIMESTAMPTZ`, `JSON`, `JSONB`).
@@ -16,7 +16,7 @@ All notable changes to **LlamaDB** are documented in this file.
 - **O(log N) fast-path PK `UPDATE` & `DELETE`:** Added `try_fast_pk_update()` and `try_fast_pk_delete()` bypassing full-table scans and the 38 KB `Statement` struct, completing the full zero-alloc OLTP CRUD fast-path quad (`INSERT`, `SELECT`, `UPDATE`, `DELETE`, `AGG`).
 
 ### Security
-- **DDL-in-TX integrity guard:** Rejected `DROP TABLE`, `ALTER TABLE ADD COLUMN`, and `ALTER TABLE RENAME TO` inside active `BEGIN` transactions so irreversible catalog mutations can never bypass `ROLLBACK`.
+- **DDL-in-TX integrity guard:** Rejected `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE ADD COLUMN`, `ALTER TABLE RENAME TO`, `TRUNCATE`, and `VACUUM` inside active `BEGIN` transactions so irreversible catalog mutations can never bypass `ROLLBACK`.
 - **`SCRAM-SHA-256` brute-force backoff:** Added `pal_sleep_ms()` (`poll(NULL, 0, ms)`) sleeping 250 ms on failed authentication attempts.
 - **WAL payload cap & overflow guard:** Added `MAX_WAL_PAYLOAD = 16 MB` and `rec_end < pos` check in `wal::open()`.
 - **Strict `catalog::load()` bounds checks:** Validates `tcount`, `nlen`, `ccount`, `clen`, and slice offsets before reading so malformed catalogs fail cleanly instead of crashing.

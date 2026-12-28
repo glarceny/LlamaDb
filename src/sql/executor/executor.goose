@@ -926,6 +926,9 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         return res;
     }
     if st.kind == sql_ast::STMT_CREATE_TABLE {
+        if db.tm.active {
+            return err_msg("CREATE TABLE cannot run inside a transaction block");
+        }
         let tname = st.table_name[0..st.table_len];
         if catalog::find_table(db.cat, tname) >= 0 {
             if st.if_not_exists { return ok_msg("CREATE TABLE", 0); }
@@ -2580,6 +2583,70 @@ fn try_pg_compat(db: Database&, sql: const u8[:]) -> QueryResult, bool {
         fp_eat_kw(sql, pos, "SELECT");
         if fp_eat_kw(sql, pos, "CURRENT_USER") {
             return single_text_res("current_user", "llamadb"), true;
+        }
+        if fp_contains_ci(sql, "PG_CATALOG.PG_DATABASE") {
+            // Native support for official psql `\l` command.
+            var res = ok_msg("SELECT", 0);
+            res.col_count = 3;
+            res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "Name");
+            res.col_names[1].len = catalog::copy_name(res.col_names[1].data[0..64], "Owner");
+            res.col_names[2].len = catalog::copy_name(res.col_names[2].data[0..64], "Encoding");
+            res.col_types[0] = catalog::COL_TEXT;
+            res.col_types[1] = catalog::COL_TEXT;
+            res.col_types[2] = catalog::COL_TEXT;
+            var r = empty_row(0);
+            var v0 = sql_ast::empty_value(); v0.kind = sql_ast::VAL_TEXT;
+            v0.text_len = catalog::copy_name(v0.text[0..sql_ast::MAX_TEXT], "llamadb");
+            var v1 = sql_ast::empty_value(); v1.kind = sql_ast::VAL_TEXT;
+            v1.text_len = catalog::copy_name(v1.text[0..sql_ast::MAX_TEXT], "llamadb");
+            var v2 = sql_ast::empty_value(); v2.kind = sql_ast::VAL_TEXT;
+            v2.text_len = catalog::copy_name(v2.text[0..sql_ast::MAX_TEXT], "UTF8");
+            r.values[0] = v0; r.values[1] = v1; r.values[2] = v2;
+            r.val_count = 3;
+            res.rows.push(r);
+            res.affected = 1;
+            return res, true;
+        }
+        if fp_contains_ci(sql, "PG_CATALOG.PG_ROLES") {
+            // Native support for official psql `\du` (expects 10 columns matching PG 16).
+            var res = ok_msg("SELECT", 0);
+            res.col_count = 10;
+            res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "rolname");
+            res.col_names[1].len = catalog::copy_name(res.col_names[1].data[0..64], "rolsuper");
+            res.col_names[2].len = catalog::copy_name(res.col_names[2].data[0..64], "rolinherit");
+            res.col_names[3].len = catalog::copy_name(res.col_names[3].data[0..64], "rolcreaterole");
+            res.col_names[4].len = catalog::copy_name(res.col_names[4].data[0..64], "rolcreatedb");
+            res.col_names[5].len = catalog::copy_name(res.col_names[5].data[0..64], "rolcanlogin");
+            res.col_names[6].len = catalog::copy_name(res.col_names[6].data[0..64], "rolconnlimit");
+            res.col_names[7].len = catalog::copy_name(res.col_names[7].data[0..64], "rolvaliduntil");
+            res.col_names[8].len = catalog::copy_name(res.col_names[8].data[0..64], "rolreplication");
+            res.col_names[9].len = catalog::copy_name(res.col_names[9].data[0..64], "rolbypassrls");
+            res.col_types[0] = catalog::COL_TEXT;
+            res.col_types[1] = catalog::COL_BOOL;
+            res.col_types[2] = catalog::COL_BOOL;
+            res.col_types[3] = catalog::COL_BOOL;
+            res.col_types[4] = catalog::COL_BOOL;
+            res.col_types[5] = catalog::COL_BOOL;
+            res.col_types[6] = catalog::COL_INT;
+            res.col_types[7] = catalog::COL_TEXT;
+            res.col_types[8] = catalog::COL_BOOL;
+            res.col_types[9] = catalog::COL_BOOL;
+            var r = empty_row(0);
+            r.values[0] = sql_ast::empty_value(); r.values[0].kind = sql_ast::VAL_TEXT;
+            r.values[0].text_len = catalog::copy_name(r.values[0].text[0..sql_ast::MAX_TEXT], "llamadb");
+            r.values[1] = sql_ast::Value { kind: sql_ast::VAL_BOOL, int_val: 1, bool_val: true, text: [0; 256], text_len: 0 };
+            r.values[2] = sql_ast::Value { kind: sql_ast::VAL_BOOL, int_val: 1, bool_val: true, text: [0; 256], text_len: 0 };
+            r.values[3] = sql_ast::Value { kind: sql_ast::VAL_BOOL, int_val: 0, bool_val: false, text: [0; 256], text_len: 0 };
+            r.values[4] = sql_ast::Value { kind: sql_ast::VAL_BOOL, int_val: 0, bool_val: false, text: [0; 256], text_len: 0 };
+            r.values[5] = sql_ast::Value { kind: sql_ast::VAL_BOOL, int_val: 1, bool_val: true, text: [0; 256], text_len: 0 };
+            r.values[6] = sql_ast::Value { kind: sql_ast::VAL_INT, int_val: 32, bool_val: false, text: [0; 256], text_len: 0 };
+            r.values[7] = sql_ast::null_value();
+            r.values[8] = sql_ast::Value { kind: sql_ast::VAL_BOOL, int_val: 0, bool_val: false, text: [0; 256], text_len: 0 };
+            r.values[9] = sql_ast::Value { kind: sql_ast::VAL_BOOL, int_val: 0, bool_val: false, text: [0; 256], text_len: 0 };
+            r.val_count = 10;
+            res.rows.push(r);
+            res.affected = 1;
+            return res, true;
         }
         if fp_contains_ci(sql, "PG_CATALOG.PG_CLASS") && fp_contains_ci(sql, "PG_NAMESPACE") {
             // Native support for official psql `\dt` command!

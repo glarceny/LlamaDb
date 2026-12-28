@@ -96,10 +96,30 @@ def main():
             assert run_psql("SELECT id FROM items WHERE id = 1;").stdout.strip() == ""
             ok("SAVEPOINT + ROLLBACK TO preserves row 2 and commits delete of row 1")
 
-            # 6. VACUUM + CHECKPOINT
+            # 6. VACUUM + CHECKPOINT + ANALYZE + DUMP + psql \dt / \l / \du
             assert run_psql("VACUUM items;").returncode == 0
             assert run_psql("CHECKPOINT;").returncode == 0
-            ok("VACUUM + CHECKPOINT succeeded cleanly")
+            an = run_psql("ANALYZE items;")
+            assert an.returncode == 0 and "items|498|0|" in an.stdout, an.stderr
+            dp = run_psql("DUMP items;")
+            assert dp.returncode == 0 and "CREATE TABLE items" in dp.stdout and "INSERT INTO items VALUES" in dp.stdout
+            r_dt = subprocess.run(["/usr/bin/psql", dsn, "-c", "\\dt"], env=penv, capture_output=True, text=True, timeout=10)
+            assert r_dt.returncode == 0 and "items" in r_dt.stdout, r_dt.stderr
+            r_l = subprocess.run(["/usr/bin/psql", dsn, "-c", "\\l"], env=penv, capture_output=True, text=True, timeout=10)
+            assert r_l.returncode == 0 and "llamadb" in r_l.stdout, r_l.stderr
+            r_du = subprocess.run(["/usr/bin/psql", dsn, "-c", "\\du"], env=penv, capture_output=True, text=True, timeout=10)
+            assert r_du.returncode == 0 and "llamadb" in r_du.stdout, r_du.stderr
+            # DDL inside active TX MUST be rejected
+            for bad_ddl in (
+                "BEGIN; CREATE TABLE bad_t (id INT PRIMARY KEY); ROLLBACK;",
+                "BEGIN; DROP TABLE items; ROLLBACK;",
+                "BEGIN; ALTER TABLE items ADD COLUMN x INT; ROLLBACK;",
+                "BEGIN; TRUNCATE TABLE items; ROLLBACK;",
+                "BEGIN; VACUUM items; ROLLBACK;",
+            ):
+                rr = run_psql(bad_ddl)
+                assert rr.returncode != 0 and "transaction block" in rr.stderr, f"DDL guard failed for: {bad_ddl}"
+            ok("VACUUM, CHECKPOINT, ANALYZE, DUMP, psql \\dt/\\l/\\du, and all 5 DDL-in-TX guards passed")
         finally:
             proc.terminate()
             proc.wait(timeout=5)
