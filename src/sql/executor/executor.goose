@@ -2448,6 +2448,38 @@ fn try_pg_compat(db: Database&, sql: const u8[:]) -> QueryResult, bool {
         if fp_eat_kw(sql, pos, "STANDARD_CONFORMING_STRINGS") {
             return single_text_res("standard_conforming_strings", "on"), true;
         }
+        if fp_eat_kw(sql, pos, "INDEXES") {
+            var res = ok_msg("SHOW INDEXES", 0);
+            res.col_count = 4;
+            res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "table_name");
+            res.col_names[1].len = catalog::copy_name(res.col_names[1].data[0..64], "index_name");
+            res.col_names[2].len = catalog::copy_name(res.col_names[2].data[0..64], "index_type");
+            res.col_names[3].len = catalog::copy_name(res.col_names[3].data[0..64], "root_page");
+            res.col_types[0] = catalog::COL_TEXT;
+            res.col_types[1] = catalog::COL_TEXT;
+            res.col_types[2] = catalog::COL_TEXT;
+            res.col_types[3] = catalog::COL_INT;
+            for i in db.cat.table_count {
+                if db.cat.tables[i].dropped { continue; }
+                var r = empty_row(i);
+                var v0 = sql_ast::empty_value(); v0.kind = sql_ast::VAL_TEXT;
+                v0.text_len = catalog::copy_name(v0.text[0..sql_ast::MAX_TEXT], db.cat.tables[i].name[0..db.cat.tables[i].name_len]);
+                var iname: u8[>..] = [];
+                iname.append(db.cat.tables[i].name[0..db.cat.tables[i].name_len]);
+                iname.append("_pkey");
+                var v1 = sql_ast::empty_value(); v1.kind = sql_ast::VAL_TEXT;
+                v1.text_len = catalog::copy_name(v1.text[0..sql_ast::MAX_TEXT], iname[0..iname.len]);
+                var v2 = sql_ast::empty_value(); v2.kind = sql_ast::VAL_TEXT;
+                v2.text_len = catalog::copy_name(v2.text[0..sql_ast::MAX_TEXT], "btree (300-way)");
+                var v3 = sql_ast::empty_value(); v3.kind = sql_ast::VAL_INT;
+                v3.int_val = db.cat.tables[i].index_root_page as! i64;
+                r.values[0] = v0; r.values[1] = v1; r.values[2] = v2; r.values[3] = v3;
+                r.val_count = 4;
+                res.rows.push(r);
+            }
+            res.affected = res.rows.len;
+            return res, true;
+        }
         return err_msg(""), false;
     }
     pos = 0;
@@ -2470,6 +2502,36 @@ fn try_pg_compat(db: Database&, sql: const u8[:]) -> QueryResult, bool {
         fp_eat_kw(sql, pos, "SELECT");
         if fp_eat_kw(sql, pos, "CURRENT_USER") {
             return single_text_res("current_user", "llamadb"), true;
+        }
+        if fp_contains_ci(sql, "PG_CATALOG.PG_CLASS") && fp_contains_ci(sql, "PG_NAMESPACE") {
+            // Native support for official psql `\dt` command!
+            var res = ok_msg("SELECT", 0);
+            res.col_count = 4;
+            res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "Schema");
+            res.col_names[1].len = catalog::copy_name(res.col_names[1].data[0..64], "Name");
+            res.col_names[2].len = catalog::copy_name(res.col_names[2].data[0..64], "Type");
+            res.col_names[3].len = catalog::copy_name(res.col_names[3].data[0..64], "Owner");
+            res.col_types[0] = catalog::COL_TEXT;
+            res.col_types[1] = catalog::COL_TEXT;
+            res.col_types[2] = catalog::COL_TEXT;
+            res.col_types[3] = catalog::COL_TEXT;
+            for i in db.cat.table_count {
+                if db.cat.tables[i].dropped { continue; }
+                var r = empty_row(i);
+                var v0 = sql_ast::empty_value(); v0.kind = sql_ast::VAL_TEXT;
+                v0.text_len = catalog::copy_name(v0.text[0..sql_ast::MAX_TEXT], "public");
+                var v1 = sql_ast::empty_value(); v1.kind = sql_ast::VAL_TEXT;
+                v1.text_len = catalog::copy_name(v1.text[0..sql_ast::MAX_TEXT], db.cat.tables[i].name[0..db.cat.tables[i].name_len]);
+                var v2 = sql_ast::empty_value(); v2.kind = sql_ast::VAL_TEXT;
+                v2.text_len = catalog::copy_name(v2.text[0..sql_ast::MAX_TEXT], "table");
+                var v3 = sql_ast::empty_value(); v3.kind = sql_ast::VAL_TEXT;
+                v3.text_len = catalog::copy_name(v3.text[0..sql_ast::MAX_TEXT], "llamadb");
+                r.values[0] = v0; r.values[1] = v1; r.values[2] = v2; r.values[3] = v3;
+                r.val_count = 4;
+                res.rows.push(r);
+            }
+            res.affected = res.rows.len;
+            return res, true;
         }
         if fp_contains_ci(sql, "INFORMATION_SCHEMA.COLUMNS") {
             var res = ok_msg("SELECT", 0);
