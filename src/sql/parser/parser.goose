@@ -751,7 +751,36 @@ fn parse(sql: const u8[:]) -> sql_ast::Statement, u8[>..], bool {
     else if eat_kw(p, toks, "SET") { st.kind = sql_ast::STMT_SET; ok = true; }
     else if eat_kw(p, toks, "BEGIN") { st.kind = sql_ast::STMT_BEGIN; ok = true; }
     else if eat_kw(p, toks, "COMMIT") { st.kind = sql_ast::STMT_COMMIT; ok = true; }
-    else if eat_kw(p, toks, "ROLLBACK") { st.kind = sql_ast::STMT_ROLLBACK; ok = true; }
+    else if eat_kw(p, toks, "ROLLBACK") {
+        if eat_kw(p, toks, "TO") {
+            eat_kw(p, toks, "SAVEPOINT");
+            let nt = cur(p, toks);
+            if nt.kind != sql_lexer::TOK_IDENT { fail(p, "expected savepoint name"); return st, err_vec(p), false; }
+            st.kind = sql_ast::STMT_ROLLBACK_TO;
+            st.table_len = catalog::copy_name(st.table_name[0..64], nt.text[0..nt.text_len]);
+            advance(p, toks);
+        } else {
+            st.kind = sql_ast::STMT_ROLLBACK;
+        }
+        ok = true;
+    }
+    else if eat_kw(p, toks, "SAVEPOINT") {
+        let nt = cur(p, toks);
+        if nt.kind != sql_lexer::TOK_IDENT { fail(p, "expected savepoint name"); return st, err_vec(p), false; }
+        st.kind = sql_ast::STMT_SAVEPOINT;
+        st.table_len = catalog::copy_name(st.table_name[0..64], nt.text[0..nt.text_len]);
+        advance(p, toks);
+        ok = true;
+    }
+    else if eat_kw(p, toks, "RELEASE") {
+        eat_kw(p, toks, "SAVEPOINT");
+        let nt = cur(p, toks);
+        if nt.kind != sql_lexer::TOK_IDENT { fail(p, "expected savepoint name"); return st, err_vec(p), false; }
+        st.kind = sql_ast::STMT_RELEASE_SP;
+        st.table_len = catalog::copy_name(st.table_name[0..64], nt.text[0..nt.text_len]);
+        advance(p, toks);
+        ok = true;
+    }
     else { fail(p, "unknown SQL statement"); ok = false; }
 
     if ok && cur(p, toks).kind == sql_lexer::TOK_SEMI {

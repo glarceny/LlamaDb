@@ -183,6 +183,16 @@ fn compute_pg_md5(password: const u8[:], user: const u8[:], salt: const u8[:]) -
     return expected;
 }
 
+// Constant-time byte comparison to prevent timing side-channels on auth digests.
+fn const_time_eq(a: const u8[:], b: const u8[:]) -> bool {
+    if a.len != b.len { return false; }
+    var diff: u8 = 0;
+    for i in a.len {
+        diff = diff | (a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
 // Performs PostgreSQL v3 startup handshake (SSLRequest -> 'N', MD5 password auth).
 fn handle_startup(cfd: i32, conn_id: u32, expected_password: const u8[:]) -> bool {
     var hdr8: u8[8] = [0; 8];
@@ -206,12 +216,11 @@ fn handle_startup(cfd: i32, conn_id: u32, expected_password: const u8[:]) -> boo
 
         if expected_password.len > 0 {
             let user = extract_startup_user(body[0..rem]);
-            var salt: u8[4] = [
-                ((conn_id * 1103515245 + 12345) & 0xFF) as u8,
-                ((conn_id * 2246822519 + 77) & 0xFF) as u8,
-                ((conn_id * 3266489917 + 19) & 0xFF) as u8,
-                ((conn_id * 668265263 + 211) & 0xFF) as u8,
-            ];
+            var salt: u8[4] = [0; 4];
+            if pal_net::random_bytes(salt[0..4]) != 4 {
+                send_error(cfd, "XX000", "CSPRNG failure generating auth salt");
+                return false;
+            }
             if !send_auth_md5_request(cfd, salt[0..4]) { return false; }
             var ph: u8[5] = [0; 5];
             if pal_net::tcp_read_exact(cfd, ph[0..5]) != 5 || ph[0] != 'p' { return false; }
@@ -223,13 +232,13 @@ fn handle_startup(cfd: i32, conn_id: u32, expected_password: const u8[:]) -> boo
             var clean_len = plen;
             while clean_len > 0 && pb[clean_len - 1] == 0 { clean_len = clean_len - 1; }
             let expected_md5 = compute_pg_md5(expected_password, user[0..user.len], salt[0..4]);
-            if !catalog::str_eq(pb[0..clean_len], expected_md5[0..expected_md5.len]) {
+            if !const_time_eq(pb[0..clean_len], expected_md5[0..expected_md5.len]) {
                 send_error(cfd, "28P01", "password authentication failed");
                 return false;
             }
         }
         if !send_auth_ok(cfd) { return false; }
-        if !send_param_status(cfd, "server_version", "16.0 (LlamaDB 0.0.1.0)") { return false; }
+        if !send_param_status(cfd, "server_version", "16.0 (LlamaDB 0.1.0.0)") { return false; }
         if !send_param_status(cfd, "client_encoding", "UTF8") { return false; }
         if !send_param_status(cfd, "standard_conforming_strings", "on") { return false; }
         if !send_backend_key(cfd, conn_id, 424242) { return false; }
@@ -415,12 +424,25 @@ fn handle_one_message(db: sql_exec::Database&, cs: ClientState&, tx_owner_fd: i3
         let query = body[0..qlen];
         var start: i64 = 0;
         var in_quote = false;
+        var in_comment = false;
         var i: i64 = 0;
         var any_stmt = false;
         while i <= qlen {
             let at_end = i == qlen;
-            if !at_end && body[i] == '\'' { in_quote = !in_quote; }
-            if at_end || (!in_quote && body[i] == ';') {
+            if !at_end {
+                if in_comment {
+                    if body[i] == '\n' { in_comment = false; }
+                    i = i + 1;
+                    continue;
+                }
+                if !in_quote && body[i] == '-' && i + 1 < qlen && body[i + 1] == '-' {
+                    in_comment = true;
+                    i = i + 2;
+                    continue;
+                }
+                if body[i] == '\'' { in_quote = !in_quote; }
+            }
+            if at_end || (!in_quote && !in_comment && body[i] == ';') {
                 var lo = start;
                 var hi = i;
                 while lo < hi && (query[lo] == ' ' || query[lo] == '\t' || query[lo] == '\n' || query[lo] == '\r') { lo = lo + 1; }

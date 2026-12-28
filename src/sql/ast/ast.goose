@@ -21,6 +21,9 @@ let STMT_ALTER_RENAME: u8 = 16;
 let STMT_CHECKPOINT: u8 = 17;
 let STMT_SHOW_STATS: u8 = 18;
 let STMT_DESCRIBE: u8 = 19;
+let STMT_SAVEPOINT: u8 = 20;
+let STMT_ROLLBACK_TO: u8 = 21;
+let STMT_RELEASE_SP: u8 = 22;
 
 let VAL_INT: u8 = 1;
 let VAL_TEXT: u8 = 2;

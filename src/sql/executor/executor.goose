@@ -422,10 +422,10 @@ fn mark_tuple_dead(db: Database&, rpage: u64, rslot: u64, xmax: u64) -> bool {
     return set_tuple_alive(db, rpage, rslot, 0, xmax);
 }
 
-fn apply_undo_stack(db: Database&) -> i64 {
+fn apply_undo_to(db: Database&, stop_at: i64) -> i64 {
     var undone: i64 = 0;
     var i = db.tm.undo_count - 1;
-    while i >= 0 {
+    while i >= stop_at {
         let u = db.tm.undo[i];
         if u.kind == tx::UNDO_INSERT {
             set_tuple_alive(db, u.new_page, u.new_slot, 0, db.tm.current_tx_id);
@@ -443,7 +443,12 @@ fn apply_undo_stack(db: Database&) -> i64 {
         }
         i = i - 1;
     }
+    db.tm.undo_count = stop_at;
     return undone;
+}
+
+fn apply_undo_stack(db: Database&) -> i64 {
+    return apply_undo_to(db, 0);
 }
 
 // Validates NOT NULL, PRIMARY KEY, and UNIQUE constraints against live rows.
@@ -660,7 +665,7 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         for i in db.cat.table_count {
             if !db.cat.tables[i].dropped { active_tables = active_tables + 1; }
         }
-        push_stat_row(res, 1, "version", "0.0.1.0");
+        push_stat_row(res, 1, "version", "0.1.0.0");
         push_stat_int(res, 2, "page_size", page::PAGE_SIZE);
         push_stat_int(res, 3, "buffer_frames", buffer::MAX_FRAMES);
         push_stat_int(res, 4, "next_page_id", db.dm.next_page_id as! i64);
@@ -730,7 +735,34 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         format(msg, "ROLLBACK (reverted ", undone, " op(s))");
         return ok_msg(msg, undone);
     }
+    if st.kind == sql_ast::STMT_SAVEPOINT {
+        if !tx::add_savepoint(db.tm, st.table_name[0..st.table_len]) {
+            return err_msg("SAVEPOINT requires an active transaction (max 16)");
+        }
+        return ok_msg("SAVEPOINT", 0);
+    }
+    if st.kind == sql_ast::STMT_ROLLBACK_TO {
+        if !db.tm.active { return err_msg("no active transaction"); }
+        let idx = tx::find_savepoint(db.tm, st.table_name[0..st.table_len]);
+        if idx < 0 { return err_msg("savepoint does not exist"); }
+        let stop = db.tm.savepoints[idx].undo_pos;
+        let undone = apply_undo_to(db, stop);
+        db.tm.savepoint_count = idx + 1; // savepoint stays active per SQL standard
+        catalog::save(db.cat, db.bp, db.dm);
+        var msg: u8[>..] = [];
+        format(msg, "ROLLBACK (reverted ", undone, " op(s) to savepoint)");
+        return ok_msg(msg, undone);
+    }
+    if st.kind == sql_ast::STMT_RELEASE_SP {
+        if !tx::release_savepoint(db.tm, st.table_name[0..st.table_len]) {
+            return err_msg("savepoint does not exist");
+        }
+        return ok_msg("RELEASE", 0);
+    }
     if st.kind == sql_ast::STMT_VACUUM {
+        if db.tm.active {
+            return err_msg("VACUUM cannot run inside a transaction block");
+        }
         var total_live: i64 = 0;
         var total_dead: i64 = 0;
         if st.table_len > 0 {
@@ -761,7 +793,7 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             res.col_types[0] = catalog::COL_TEXT;
             var v = sql_ast::empty_value();
             v.kind = sql_ast::VAL_TEXT;
-            v.text_len = catalog::copy_name(v.text[0..sql_ast::MAX_TEXT], "LlamaDB 0.0.1.0 (Goose systems engine, PG wire v3)");
+            v.text_len = catalog::copy_name(v.text[0..sql_ast::MAX_TEXT], "LlamaDB 0.1.0.0 (Goose systems engine, PG wire v3)");
             r.values[0] = v;
         } else {
             res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "?column?");

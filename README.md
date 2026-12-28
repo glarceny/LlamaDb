@@ -1,8 +1,8 @@
-# LlamaDB v0.0.1.0
+# LlamaDB v0.1.0.0
 
 Open-source, modular relational database management system (RDBMS) built from scratch using **Goose** ([`aardappel/goose`](https://github.com/aardappel/goose)).
 
-> Status: **137/137 verified tests passing** (0 errors, 0 failures) — Storage, B+Tree, WAL (`kill -9` + torn-tail recovery), Atomic Transactions & `ROLLBACK`, SQL Engine (`INNER`/`LEFT JOIN`, `GROUP BY`/`HAVING`, `ALTER TABLE`, `VACUUM`, `CHECKPOINT`), MD5 Auth, Multi-Client `poll()` Server (**PostgreSQL Wire Protocol v3**), and GitHub Actions CI.
+> Status: **v0.1.0.0 Released** — **142+ verified tests passing** (0 errors, 0 failures) — Storage, B+Tree, WAL (`kill -9` + torn-tail recovery), Atomic Transactions & `SAVEPOINT`, SQL Engine (`INNER`/`LEFT JOIN`, `GROUP BY`/`HAVING`, `ALTER TABLE`, `VACUUM`, `CHECKPOINT`), CSPRNG MD5 Auth, Multi-Client `poll()` Server (**PostgreSQL Wire Protocol v3**), Apache-2.0, and GitHub Actions CI.
 
 ## Arsitektur & Standar Keamanan
 - **100% engine internal buatan sendiri di Goose** (flat inline structs, tanpa GC, tanpa heap allocator tradisional).
@@ -36,5 +36,7 @@ PGPASSWORD=rahasia psql -h 127.0.0.1 -p 5432 -U llamadb -d llamadb
 
 ## Lisensi & Dokumentasi
 - Lisensi: [Apache-2.0](LICENSE)
+- Perbandingan PostgreSQL 17/18: [docs/POSTGRESQL_COMPARISON.md](docs/POSTGRESQL_COMPARISON.md)
+- Changelog: [CHANGELOG.md](CHANGELOG.md)
 - Arsitektur: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Kontribusi: [CONTRIBUTING.md](CONTRIBUTING.md)

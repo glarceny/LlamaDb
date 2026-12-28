@@ -9,6 +9,13 @@ let UNDO_DELETE: u8 = 2;
 let UNDO_UPDATE: u8 = 3;
 
 let MAX_UNDO: i64 = 1024;
+let MAX_SAVEPOINTS: i64 = 16;
+
+struct Savepoint {
+    name: u8[64],
+    name_len: i64,
+    undo_pos: i64,
+}
 
 struct UndoEntry {
     kind: u8,
@@ -29,6 +36,12 @@ struct TxManager {
     aborted_count: u64,
     undo: UndoEntry[1024],
     undo_count: i64,
+    savepoints: Savepoint[16],
+    savepoint_count: i64,
+}
+
+fn empty_savepoint() -> Savepoint {
+    return Savepoint { name: [0; 64], name_len: 0, undo_pos: 0 };
 }
 
 fn empty_undo() -> UndoEntry {
@@ -53,6 +66,8 @@ fn create() -> TxManager {
         aborted_count: 0,
         undo: [empty_undo(); 1024],
         undo_count: 0,
+        savepoints: [empty_savepoint(); 16],
+        savepoint_count: 0,
     };
 }
 
@@ -67,6 +82,7 @@ fn begin(tm: TxManager&, wm: wal::WalManager&) -> u64, bool {
     tm.current_tx_id = tid;
     tm.last_lsn = lsn;
     tm.undo_count = 0;
+    tm.savepoint_count = 0;
     return tid, true;
 }
 
@@ -96,6 +112,7 @@ fn commit(tm: TxManager&, wm: wal::WalManager&) -> bool {
     tm.active = false;
     tm.current_tx_id = 0;
     tm.undo_count = 0;
+    tm.savepoint_count = 0;
     tm.committed_count = tm.committed_count + 1;
     return true;
 }
@@ -109,6 +126,7 @@ fn finish_abort(tm: TxManager&, wm: wal::WalManager&) -> bool {
     tm.active = false;
     tm.current_tx_id = 0;
     tm.undo_count = 0;
+    tm.savepoint_count = 0;
     tm.aborted_count = tm.aborted_count + 1;
     return true;
 }
@@ -116,4 +134,40 @@ fn finish_abort(tm: TxManager&, wm: wal::WalManager&) -> bool {
 fn rollback(tm: TxManager&, wm: wal::WalManager&) -> bool {
     if !tm.active { return false; }
     return finish_abort(tm, wm);
+}
+
+fn add_savepoint(tm: TxManager&, name: const u8[:]) -> bool {
+    if !tm.active { return false; }
+    // Replace existing savepoint with same name (SQL standard).
+    for i in tm.savepoint_count {
+        if catalog::str_eq_ci(tm.savepoints[i].name[0..tm.savepoints[i].name_len], name) {
+            tm.savepoints[i].undo_pos = tm.undo_count;
+            return true;
+        }
+    }
+    if tm.savepoint_count >= MAX_SAVEPOINTS { return false; }
+    var sp = empty_savepoint();
+    sp.name_len = catalog::copy_name(sp.name[0..64], name);
+    sp.undo_pos = tm.undo_count;
+    tm.savepoints[tm.savepoint_count] = sp;
+    tm.savepoint_count = tm.savepoint_count + 1;
+    return true;
+}
+
+fn find_savepoint(tm: TxManager&, name: const u8[:]) -> i64 {
+    var i = tm.savepoint_count - 1;
+    while i >= 0 {
+        if catalog::str_eq_ci(tm.savepoints[i].name[0..tm.savepoints[i].name_len], name) {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn release_savepoint(tm: TxManager&, name: const u8[:]) -> bool {
+    let idx = find_savepoint(tm, name);
+    if idx < 0 { return false; }
+    tm.savepoint_count = idx;
+    return true;
 }

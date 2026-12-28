@@ -36,7 +36,7 @@ fn parse_port(s: const u8[:]) -> i32, bool {
 fn main() {
     let argv = args();
     if argv.len < 2 {
-        print("LlamaDB v0.0.1.0 — llamad TCP server (PostgreSQL Wire Protocol v3)");
+        print("LlamaDB v0.1.0.0 — llamad TCP server (PostgreSQL Wire Protocol v3)");
         print("Usage: llamad <db_path> [port] [--bind-all] [--password <secret>]");
         return;
     }
@@ -71,7 +71,7 @@ fn main() {
 
     let host = if bind_all != 0 { "0.0.0.0" } else { "127.0.0.1" };
     let auth_mode = if password.len > 0 { "md5" } else { "trust" };
-    print("LlamaDB v0.0.1.0 server listening on ", host, ":", port, " (PG Wire v3, auth=", auth_mode, ", multi-client poll)");
+    print("LlamaDB v0.1.0.0 server listening on ", host, ":", port, " (PG Wire v3, auth=", auth_mode, ", multi-client poll)");
     print("Database file: ", db_path);
     if db.wm.truncated_bytes > 0 {
         print("WAL recovery: trimmed ", db.wm.truncated_bytes, " torn/corrupt trailing byte(s)");

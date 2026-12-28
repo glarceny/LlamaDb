@@ -14,8 +14,23 @@
 #include <poll.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/random.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
+
+/* Cryptographically secure random bytes (CSPRNG) for auth salts. */
+static int32_t pal_random_bytes(sl_u8 out) {
+    if (out.len <= 0) return -1;
+    int64_t done = 0;
+    while (done < out.len) {
+        size_t chunk = (size_t)(out.len - done);
+        if (chunk > 256) chunk = 256;
+        if (getentropy(out.data + done, chunk) != 0) return -1;
+        done += (int64_t)chunk;
+    }
+    return (int32_t)done;
+}
 
 /* Returns 1 if fd is readable within timeout_ms, 0 on timeout, -1 on error. */
 static int32_t pal_fd_poll_read(int32_t fd, int32_t timeout_ms) {
@@ -145,6 +160,11 @@ static int32_t pal_tcp_accept(int32_t listen_fd) {
         }
         int nodelay = 1;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        /* Guard against slowloris / partial-frame DoS stalling the event loop. */
+        struct timeval tv;
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         return (int32_t)cfd;
     }
 }
