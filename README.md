@@ -11,7 +11,7 @@ Open-source, modular relational database management system (RDBMS) built from sc
 - **Isolasi Multi-Client:** Setiap sesi TCP (`ClientState`, max 32 simultan) punya buffer `prepared_sql` & `bound_sql` terpisah; jika client pemilik transaksi aktif putus mendadak, server **otomatis me-`ROLLBACK` transaksi yatim**.
 - **Two-Phase Atomic `UPDATE`:** Validasi seluruh baris & deteksi tabrakan `PRIMARY KEY`/`UNIQUE` intra-batch dilakukan sebelum mutasi heap/B+Tree dimulai.
 - **Auto-Commit Durability:** Setiap `INSERT`/`UPDATE`/`DELETE` di luar `BEGIN` langsung mem-flush dirty page + `fdatasync`.
-- **PostgreSQL Wire Protocol v3:** Simple Query (`'Q'`), Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync` dengan `$1`, `$2`), `NULL` encoding (`-1`), dan `AuthenticationMD5Password` (`--password <secret>`).
+- **PostgreSQL Wire Protocol v3:** Simple Query (`'Q'`), Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync` dengan `$1`, `$2`), `NULL` encoding (`-1`), dan **PostgreSQL 18 `SCRAM-SHA-256` (SASL, RFC 5802/7677) mutual authentication** (`--password <secret>`).
 
 ## Fitur SQL Lengkap
 - **DDL:** `CREATE TABLE [IF NOT EXISTS]` (`PRIMARY KEY`, `UNIQUE`, `NOT NULL`), `ALTER TABLE ... ADD COLUMN`, `ALTER TABLE ... RENAME TO`, `DROP TABLE [IF EXISTS]`, `DESCRIBE <table>`, `SHOW TABLES`

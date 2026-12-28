@@ -9,6 +9,7 @@ import std;
 import llamadb from "../..";
 import llamadb.pal.io.io;
 import llamadb.pal.net.net;
+import llamadb.pal.crypto.crypto;
 import llamadb.src.common.crc32c;
 import llamadb.src.common.codec;
 import llamadb.src.storage.page.page;

@@ -193,7 +193,185 @@ fn const_time_eq(a: const u8[:], b: const u8[:]) -> bool {
     return diff == 0;
 }
 
-// Performs PostgreSQL v3 startup handshake (SSLRequest -> 'N', MD5 password auth).
+fn send_auth_sasl_init(cfd: i32) -> bool {
+    var p: u8[>..] = [];
+    push_u32be(p, 10); // AuthenticationSASL
+    push_cstr(p, "SCRAM-SHA-256");
+    p.push(0); // end of mechanism list
+    return send_msg(cfd, 'R', p[0..p.len]);
+}
+
+fn send_auth_sasl_continue(cfd: i32, data: const u8[:]) -> bool {
+    var p: u8[>..] = [];
+    push_u32be(p, 11); // AuthenticationSASLContinue
+    for i in data.len { p.push(data[i]); }
+    return send_msg(cfd, 'R', p[0..p.len]);
+}
+
+fn send_auth_sasl_final(cfd: i32, data: const u8[:]) -> bool {
+    var p: u8[>..] = [];
+    push_u32be(p, 12); // AuthenticationSASLFinal
+    for i in data.len { p.push(data[i]); }
+    return send_msg(cfd, 'R', p[0..p.len]);
+}
+
+// Extracts attribute value for `<key>=...` from comma-separated SCRAM message.
+fn scram_get_attr(msg: const u8[:], key: u8) -> u8[>..], bool {
+    var out: u8[>..] = [];
+    var i: i64 = 0;
+    while i < msg.len {
+        if i + 1 < msg.len && msg[i] == key && msg[i + 1] == '=' {
+            var j = i + 2;
+            while j < msg.len && msg[j] != ',' {
+                out.push(msg[j]);
+                j = j + 1;
+            }
+            return out, true;
+        }
+        while i < msg.len && msg[i] != ',' { i = i + 1; }
+        i = i + 1;
+    }
+    return out, false;
+}
+
+// Full RFC 5802 / RFC 7677 SCRAM-SHA-256 (PostgreSQL 18 default auth).
+fn handle_scram_sha256(cfd: i32, expected_password: const u8[:]) -> bool {
+    if !send_auth_sasl_init(cfd) { return false; }
+
+    // 1. Read SASLInitialResponse ('p')
+    var ph1: u8[5] = [0; 5];
+    if pal_net::tcp_read_exact(cfd, ph1[0..5]) != 5 || ph1[0] != 'p' { return false; }
+    let l1 = codec::get_u32be(ph1[0..5], 1) as i64 - 4;
+    if l1 < 18 || l1 > 4096 { return false; }
+    var b1: u8[>..] = [];
+    for _ in l1 { b1.push(0); }
+    if pal_net::tcp_read_exact(cfd, b1[0..l1]) != l1 { return false; }
+
+    let mech_end = find_cstr_end(b1, 0);
+    if !catalog::str_eq(b1[0..mech_end], "SCRAM-SHA-256") {
+        send_error(cfd, "28000", "unsupported SASL mechanism");
+        return false;
+    }
+    let pos_len = mech_end + 1;
+    if pos_len + 4 > l1 { return false; }
+    let cf_len = codec::get_u32be(b1, pos_len) as! i32;
+    let cf_start = pos_len + 4;
+    if cf_len <= 0 || cf_start + cf_len > l1 { return false; }
+    let client_first = b1[cf_start..cf_start + cf_len];
+
+    // Skip GS2 header (everything up to and including the second ',')
+    var commas: i64 = 0;
+    var bare_start: i64 = 0;
+    for i in client_first.len {
+        if client_first[i] == ',' {
+            commas = commas + 1;
+            if commas == 2 { bare_start = i + 1; break; }
+        }
+    }
+    if commas < 2 || bare_start >= client_first.len { return false; }
+    let client_first_bare = client_first[bare_start..client_first.len];
+    let cnonce, cnok = scram_get_attr(client_first_bare, 'r');
+    if !cnok || cnonce.len == 0 { return false; }
+
+    // 2. Generate CSPRNG salt (16 bytes) & server nonce (18 bytes)
+    var salt_raw: u8[16] = [0; 16];
+    var sn_raw: u8[18] = [0; 18];
+    if pal_net::random_bytes(salt_raw[0..16]) != 16 { return false; }
+    if pal_net::random_bytes(sn_raw[0..18]) != 18 { return false; }
+    var salt_b64: u8[24] = [0; 24];
+    var sn_b64: u8[24] = [0; 24];
+    let salt_b64_len = pal_crypto::base64_encode(salt_raw[0..16], salt_b64[0..24]);
+    let sn_b64_len = pal_crypto::base64_encode(sn_raw[0..18], sn_b64[0..24]);
+    if salt_b64_len <= 0 || sn_b64_len <= 0 { return false; }
+
+    var combined_nonce: u8[>..] = [];
+    for i in cnonce.len { combined_nonce.push(cnonce[i]); }
+    for i in sn_b64_len { combined_nonce.push(sn_b64[i]); }
+
+    let iters: i32 = 4096;
+    var server_first: u8[>..] = [];
+    server_first.append("r=");
+    for i in combined_nonce.len { server_first.push(combined_nonce[i]); }
+    server_first.append(",s=");
+    for i in salt_b64_len { server_first.push(salt_b64[i]); }
+    format(server_first, ",i=", iters);
+    if !send_auth_sasl_continue(cfd, server_first[0..server_first.len]) { return false; }
+
+    // 3. Read SASLResponse ('p')
+    var ph2: u8[5] = [0; 5];
+    if pal_net::tcp_read_exact(cfd, ph2[0..5]) != 5 || ph2[0] != 'p' { return false; }
+    let l2 = codec::get_u32be(ph2[0..5], 1) as i64 - 4;
+    if l2 <= 0 || l2 > 4096 { return false; }
+    var cf2: u8[>..] = [];
+    for _ in l2 { cf2.push(0); }
+    if pal_net::tcp_read_exact(cfd, cf2[0..l2]) != l2 { return false; }
+
+    // Verify nonce matches to prevent replay.
+    let r_got, rok = scram_get_attr(cf2[0..l2], 'r');
+    if !rok || !const_time_eq(r_got[0..r_got.len], combined_nonce[0..combined_nonce.len]) {
+        send_error(cfd, "28P01", "SCRAM nonce mismatch");
+        return false;
+    }
+
+    // Locate ",p=" separator.
+    var p_pos: i64 = -1;
+    var idx: i64 = 0;
+    while idx + 2 < l2 {
+        if cf2[idx] == ',' && cf2[idx + 1] == 'p' && cf2[idx + 2] == '=' {
+            p_pos = idx;
+            break;
+        }
+        idx = idx + 1;
+    }
+    if p_pos < 0 { return false; }
+    let client_final_wo_proof = cf2[0..p_pos];
+    let proof_b64 = cf2[p_pos + 3..l2];
+    var client_proof: u8[32] = [0; 32];
+    if pal_crypto::base64_decode(proof_b64, client_proof[0..32]) != 32 {
+        send_error(cfd, "28P01", "invalid SCRAM proof encoding");
+        return false;
+    }
+
+    // 4. Compute SCRAM-SHA-256 keys & AuthMessage
+    var salted_pw: u8[32] = [0; 32];
+    var client_key: u8[32] = [0; 32];
+    var stored_key: u8[32] = [0; 32];
+    var client_sig: u8[32] = [0; 32];
+    var expected_proof: u8[32] = [0; 32];
+    var server_key: u8[32] = [0; 32];
+    var server_sig: u8[32] = [0; 32];
+
+    pal_crypto::pbkdf2_sha256(expected_password, salt_raw[0..16], iters, salted_pw[0..32]);
+    pal_crypto::hmac_sha256(salted_pw[0..32], "Client Key", client_key[0..32]);
+    pal_crypto::sha256(client_key[0..32], stored_key[0..32]);
+
+    var auth_msg: u8[>..] = [];
+    for i in client_first_bare.len { auth_msg.push(client_first_bare[i]); }
+    auth_msg.push(',');
+    for i in server_first.len { auth_msg.push(server_first[i]); }
+    auth_msg.push(',');
+    for i in client_final_wo_proof.len { auth_msg.push(client_final_wo_proof[i]); }
+
+    pal_crypto::hmac_sha256(stored_key[0..32], auth_msg[0..auth_msg.len], client_sig[0..32]);
+    for i in 32 { expected_proof[i] = client_key[i] ^ client_sig[i]; }
+
+    if !const_time_eq(client_proof[0..32], expected_proof[0..32]) {
+        send_error(cfd, "28P01", "password authentication failed");
+        return false;
+    }
+
+    // 5. Mutual authentication: send ServerSignature (v=<base64>)
+    pal_crypto::hmac_sha256(salted_pw[0..32], "Server Key", server_key[0..32]);
+    pal_crypto::hmac_sha256(server_key[0..32], auth_msg[0..auth_msg.len], server_sig[0..32]);
+    var sig_b64: u8[44] = [0; 44];
+    let sig_len = pal_crypto::base64_encode(server_sig[0..32], sig_b64[0..44]);
+    var server_final: u8[>..] = [];
+    server_final.append("v=");
+    for i in sig_len { server_final.push(sig_b64[i]); }
+    return send_auth_sasl_final(cfd, server_final[0..server_final.len]);
+}
+
+// Performs PostgreSQL v3 startup handshake (SSLRequest -> 'N', SCRAM-SHA-256 auth).
 fn handle_startup(cfd: i32, conn_id: u32, expected_password: const u8[:]) -> bool {
     var hdr8: u8[8] = [0; 8];
     for _ in 4 {
@@ -215,27 +393,7 @@ fn handle_startup(cfd: i32, conn_id: u32, expected_password: const u8[:]) -> boo
         if rem > 0 && pal_net::tcp_read_exact(cfd, body[0..rem]) != rem { return false; }
 
         if expected_password.len > 0 {
-            let user = extract_startup_user(body[0..rem]);
-            var salt: u8[4] = [0; 4];
-            if pal_net::random_bytes(salt[0..4]) != 4 {
-                send_error(cfd, "XX000", "CSPRNG failure generating auth salt");
-                return false;
-            }
-            if !send_auth_md5_request(cfd, salt[0..4]) { return false; }
-            var ph: u8[5] = [0; 5];
-            if pal_net::tcp_read_exact(cfd, ph[0..5]) != 5 || ph[0] != 'p' { return false; }
-            let plen = codec::get_u32be(ph[0..5], 1) as i64 - 4;
-            if plen < 0 || plen > 1024 { return false; }
-            var pb: u8[>..] = [];
-            for _ in plen { pb.push(0); }
-            if plen > 0 && pal_net::tcp_read_exact(cfd, pb[0..plen]) != plen { return false; }
-            var clean_len = plen;
-            while clean_len > 0 && pb[clean_len - 1] == 0 { clean_len = clean_len - 1; }
-            let expected_md5 = compute_pg_md5(expected_password, user[0..user.len], salt[0..4]);
-            if !const_time_eq(pb[0..clean_len], expected_md5[0..expected_md5.len]) {
-                send_error(cfd, "28P01", "password authentication failed");
-                return false;
-            }
+            if !handle_scram_sha256(cfd, expected_password) { return false; }
         }
         if !send_auth_ok(cfd) { return false; }
         if !send_param_status(cfd, "server_version", "16.0 (LlamaDB 0.1.0.0)") { return false; }

@@ -14,10 +14,10 @@ Dokumen ini membandingkan **LlamaDB `v0.1.0.0`** (engine eksperimental baru berb
 | **WAL & Recovery** | Append-only WAL, CRC32C, checkpoint, PITR, WAL summarization (PG 17) | ✅ **Append-only `.wal` + CRC32C + auto-truncate torn tail + `CHECKPOINT` + `kill -9` durability** | ARIES redo/undo replay otomatis penuh |
 | **MVCC & TX** | Row versioning (`xmin`/`xmax`), Snapshot Isolation, `SAVEPOINT` | ✅ **`xmin`/`xmax` tuple hdr, atomic `ROLLBACK`, `SAVEPOINT`/`ROLLBACK TO`/`RELEASE`, orphan TX auto-rollback** | Concurrent Snapshot Isolation antar TX |
 | **VACUUM** | TidStore (PG 17), AIO `io_uring` (PG 18), eager freezing, autovacuum | ✅ **Physical `VACUUM [table]`** (compaction + guard di luar transaksi aktif) | Autovacuum background |
-| **Auth & Security** | **SCRAM-SHA-256 (SASL)** default; **MD5 deprecated di PG 18**; OAuth 2.0 | 🟡 **MD5 challenge-response + CSPRNG salt + constant-time compare** (⚠️ deprecated di PG 18) | **Upgrade ke SCRAM-SHA-256 (SASL, RFC 5802) + TLS** |
+| **Auth & Security** | **SCRAM-SHA-256 (SASL)** default; **MD5 deprecated di PG 18**; OAuth 2.0 | ✅ **SCRAM-SHA-256 (SASL, RFC 5802/7677)** mutual auth default (`PBKDF2 4096`, CSPRNG salt+nonce, constant-time verify, teruji via `/usr/bin/psql`) | TLS / OAuth 2.0 |
 | **Wire Protocol** | PG Wire v3 (Simple + Extended Query, Binary format, Copy) | ✅ **Simple (`'Q'`) + Extended (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync`), `NULL` (`-1`), comment-safe splitter** | Binary format & `COPY` streaming |
 | **Concurrency** | Multi-process + parallel query + fine-grained locking | 🟡 **Single-process `poll()` multiplexing** (max 32 koneksi simultan, `ClientState` terisolasi, `SO_RCVTIMEO` 5s) | Worker threads / `io_uring` |
-| **SQL Engine** | Full ANSI SQL, CTE, window functions, subquery, CBO, JSONB, `uuidv7()` | ✅ `PK`/`UNIQUE`/`NOT NULL`, `NULL`, `INNER`/`LEFT JOIN`, `GROUP BY`/`HAVING`, `IN`/`NOT IN`/`BETWEEN`/`LIKE`, `AND`/`OR`, `DISTINCT`, `ORDER BY`, `LIMIT`/`OFFSET`, `ALTER TABLE`, `DESCRIBE`, `EXPLAIN`, `SHOW STATS` | Subquery, CTE, `FLOAT`/`TIMESTAMP`, CBO histogram |
+| **SQL Engine** | Full ANSI SQL, CTE, window functions, subquery, CBO, JSONB, `uuidv7()` | ✅ `PK`/`UNIQUE`/`NOT NULL`, `NULL`, `INNER`/`LEFT JOIN`, `GROUP BY`/`HAVING`, `IN`/`NOT IN`/`BETWEEN`/`LIKE`, `AND`/`OR`, `DISTINCT`, `ORDER BY`, `LIMIT`/`OFFSET`, `ALTER TABLE`, `DESCRIBE`, `EXPLAIN`, `SHOW STATS`, **`uuidv7()` (RFC 9562)** | Subquery, CTE, `FLOAT`/`TIMESTAMP`, CBO histogram |
 
 ---
 
@@ -26,8 +26,8 @@ Dokumen ini membandingkan **LlamaDB `v0.1.0.0`** (engine eksperimental baru berb
 1. **Data Checksum Default (PG 18):**
    - PG 18 baru menjadikan data checksum aktif *default* saat `initdb`.
    - **LlamaDB sudah selaras sejak v0.0.1.0** — setiap page 8 KB & WAL record wajib dilindungi **CRC32C Castagnoli**.
-2. **MD5 Auth Deprecated (PG 18) → SCRAM-SHA-256 (SASL):**
-   - PostgreSQL 18 resmi mendeprekasi `md5`. Meski LlamaDB sudah memakai **CSPRNG salt + constant-time comparison**, target keamanan utama untuk **`v0.2.0.0`** adalah mengimplementasikan **SCRAM-SHA-256 (`AuthenticationSASL` code `10` → `11` → `12` → `0`)** + TLS.
+2. **SCRAM-SHA-256 (SASL, PG 18 Default):**
+   - PostgreSQL 18 resmi mendeprekasi `md5`. **LlamaDB sudah mengimplementasikan penuh `SCRAM-SHA-256` (`AuthenticationSASL` code `10` → `11` → `12` → `0`)** lengkap dengan mutual authentication (`ServerSignature`) dan teruji langsung dengan `/usr/bin/psql`.
 3. **TidStore & Single-Pass VACUUM (PG 17):**
    - LlamaDB saat ini sudah memiliki physical compaction (`VACUUM [table]`) dan menolak `VACUUM` di dalam transaksi aktif (sama seperti PostgreSQL).
    - Langkah selanjutnya: Visibility Map agar query scan & `VACUUM` bisa melompati page yang 100% *all-visible*.

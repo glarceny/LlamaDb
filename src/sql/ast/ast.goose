@@ -144,6 +144,7 @@ struct Statement {
     having_val: Value,
     // Literal SELECT (no FROM)
     expr_is_version: bool,
+    expr_is_uuidv7: bool,
     expr_val: Value,
     // EXPLAIN wrapper
     is_explain: bool,
@@ -232,6 +233,7 @@ fn empty_stmt() -> Statement {
         having_op: OP_EQ,
         having_val: empty_value(),
         expr_is_version: false,
+        expr_is_uuidv7: false,
         expr_val: empty_value(),
         is_explain: false,
         has_order_by: false,

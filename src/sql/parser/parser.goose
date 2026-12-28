@@ -105,6 +105,20 @@ fn parse_value(p: Parser&, toks: const sql_lexer::Token[:]) -> sql_ast::Value, b
         advance(p, toks);
         return sql_ast::null_value(), true;
     }
+    if is_kw(p, toks, "UUIDV7") {
+        advance(p, toks);
+        if cur(p, toks).kind == sql_lexer::TOK_LPAREN {
+            advance(p, toks);
+            if cur(p, toks).kind == sql_lexer::TOK_RPAREN { advance(p, toks); }
+        }
+        var ubuf: u8[36] = [0; 36];
+        let ulen = pal_crypto::uuidv7(ubuf[0..36]);
+        if ulen != 36 { fail(p, "failed to generate UUIDv7"); return sql_ast::empty_value(), false; }
+        var v = sql_ast::empty_value();
+        v.kind = sql_ast::VAL_TEXT;
+        v.text_len = catalog::copy_name(v.text[0..sql_ast::MAX_TEXT], ubuf[0..36]);
+        return v, true;
+    }
     fail(p, "expected literal value (INT, TEXT, TRUE, FALSE, or NULL)");
     return sql_ast::empty_value(), false;
 }
@@ -415,6 +429,16 @@ fn parse_select(p: Parser&, toks: const sql_lexer::Token[:]) -> sql_ast::Stateme
         }
         st.kind = sql_ast::STMT_SELECT_EXPR;
         st.expr_is_version = true;
+        return st, true;
+    }
+    if is_kw(p, toks, "UUIDV7") {
+        advance(p, toks);
+        if cur(p, toks).kind == sql_lexer::TOK_LPAREN {
+            advance(p, toks);
+            if cur(p, toks).kind == sql_lexer::TOK_RPAREN { advance(p, toks); }
+        }
+        st.kind = sql_ast::STMT_SELECT_EXPR;
+        st.expr_is_uuidv7 = true;
         return st, true;
     }
     if cur(p, toks).kind == sql_lexer::TOK_INT || cur(p, toks).kind == sql_lexer::TOK_STR

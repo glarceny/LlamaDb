@@ -19,47 +19,47 @@ check:
 build-cli:
 	@mkdir -p $(BUILD_DIR)
 	$(GOOSE) --emit-runtime $(BUILD_DIR)/goose_runtime.c
-	$(GOOSE) --include pal/io/pal_io.h -o $(BUILD_DIR)/llamasql.c src/cli/llamasql.goose
+	$(GOOSE) --include pal/io/pal_io.h --include pal/crypto/pal_crypto.h -o $(BUILD_DIR)/llamasql.c src/cli/llamasql.goose
 	$(CC) $(CFLAGS) $(BUILD_DIR)/llamasql.c $(BUILD_DIR)/goose_runtime.c -o $(BUILD_DIR)/llamasql -lm -pthread
 
 build-server:
 	@mkdir -p $(BUILD_DIR)
 	$(GOOSE) --emit-runtime $(BUILD_DIR)/goose_runtime.c
-	$(GOOSE) --include pal/io/pal_io.h --include pal/net/pal_net.h -o $(BUILD_DIR)/llamad.c src/cli/llamad.goose
+	$(GOOSE) --include pal/io/pal_io.h --include pal/net/pal_net.h --include pal/crypto/pal_crypto.h -o $(BUILD_DIR)/llamad.c src/cli/llamad.goose
 	$(CC) $(CFLAGS) $(BUILD_DIR)/llamad.c $(BUILD_DIR)/goose_runtime.c -o $(BUILD_DIR)/llamad -lm -pthread
 
 test-storage:
 	@mkdir -p $(BUILD_DIR)
 	$(GOOSE) --emit-runtime $(BUILD_DIR)/goose_runtime.c
-	$(GOOSE) --include pal/io/pal_io.h -o $(BUILD_DIR)/test_storage.c tests/unit/test_storage.goose
+	$(GOOSE) --include pal/io/pal_io.h --include pal/crypto/pal_crypto.h -o $(BUILD_DIR)/test_storage.c tests/unit/test_storage.goose
 	$(CC) $(CFLAGS) $(BUILD_DIR)/test_storage.c $(BUILD_DIR)/goose_runtime.c -o $(BUILD_DIR)/test_storage -lm -pthread
 	./$(BUILD_DIR)/test_storage
 
 test-v0010:
 	@mkdir -p $(BUILD_DIR)
 	$(GOOSE) --emit-runtime $(BUILD_DIR)/goose_runtime.c
-	$(GOOSE) --include pal/io/pal_io.h -o $(BUILD_DIR)/test_v0010.c tests/unit/test_v0010.goose
+	$(GOOSE) --include pal/io/pal_io.h --include pal/crypto/pal_crypto.h -o $(BUILD_DIR)/test_v0010.c tests/unit/test_v0010.goose
 	$(CC) $(CFLAGS) $(BUILD_DIR)/test_v0010.c $(BUILD_DIR)/goose_runtime.c -o $(BUILD_DIR)/test_v0010 -lm -pthread
 	./$(BUILD_DIR)/test_v0010
 
 test-advanced:
 	@mkdir -p $(BUILD_DIR)
 	$(GOOSE) --emit-runtime $(BUILD_DIR)/goose_runtime.c
-	$(GOOSE) --include pal/io/pal_io.h --include pal/net/pal_net.h -o $(BUILD_DIR)/test_sql_advanced.c tests/unit/test_sql_advanced.goose
+	$(GOOSE) --include pal/io/pal_io.h --include pal/net/pal_net.h --include pal/crypto/pal_crypto.h -o $(BUILD_DIR)/test_sql_advanced.c tests/unit/test_sql_advanced.goose
 	$(CC) $(CFLAGS) $(BUILD_DIR)/test_sql_advanced.c $(BUILD_DIR)/goose_runtime.c -o $(BUILD_DIR)/test_sql_advanced -lm -pthread
 	./$(BUILD_DIR)/test_sql_advanced
 
 test-v2:
 	@mkdir -p $(BUILD_DIR)
 	$(GOOSE) --emit-runtime $(BUILD_DIR)/goose_runtime.c
-	$(GOOSE) --include pal/io/pal_io.h --include pal/net/pal_net.h -o $(BUILD_DIR)/test_sql_v2.c tests/unit/test_sql_v2.goose
+	$(GOOSE) --include pal/io/pal_io.h --include pal/net/pal_net.h --include pal/crypto/pal_crypto.h -o $(BUILD_DIR)/test_sql_v2.c tests/unit/test_sql_v2.goose
 	$(CC) $(CFLAGS) $(BUILD_DIR)/test_sql_v2.c $(BUILD_DIR)/goose_runtime.c -o $(BUILD_DIR)/test_sql_v2 -lm -pthread
 	./$(BUILD_DIR)/test_sql_v2
 
 test-v3:
 	@mkdir -p $(BUILD_DIR)
 	$(GOOSE) --emit-runtime $(BUILD_DIR)/goose_runtime.c
-	$(GOOSE) --include pal/io/pal_io.h --include pal/net/pal_net.h -o $(BUILD_DIR)/test_sql_v3.c tests/unit/test_sql_v3.goose
+	$(GOOSE) --include pal/io/pal_io.h --include pal/net/pal_net.h --include pal/crypto/pal_crypto.h -o $(BUILD_DIR)/test_sql_v3.c tests/unit/test_sql_v3.goose
 	$(CC) $(CFLAGS) $(BUILD_DIR)/test_sql_v3.c $(BUILD_DIR)/goose_runtime.c -o $(BUILD_DIR)/test_sql_v3 -lm -pthread
 	./$(BUILD_DIR)/test_sql_v3
 

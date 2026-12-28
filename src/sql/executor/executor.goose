@@ -795,6 +795,15 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             v.kind = sql_ast::VAL_TEXT;
             v.text_len = catalog::copy_name(v.text[0..sql_ast::MAX_TEXT], "LlamaDB 0.1.0.0 (Goose systems engine, PG wire v3)");
             r.values[0] = v;
+        } else if st.expr_is_uuidv7 {
+            res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "uuidv7");
+            res.col_types[0] = catalog::COL_TEXT;
+            var ubuf: u8[36] = [0; 36];
+            pal_crypto::uuidv7(ubuf[0..36]);
+            var v = sql_ast::empty_value();
+            v.kind = sql_ast::VAL_TEXT;
+            v.text_len = catalog::copy_name(v.text[0..sql_ast::MAX_TEXT], ubuf[0..36]);
+            r.values[0] = v;
         } else {
             res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "?column?");
             res.col_types[0] = if st.expr_val.kind == sql_ast::VAL_NULL { catalog::COL_TEXT } else { st.expr_val.kind };

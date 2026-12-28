@@ -7,6 +7,7 @@ import os;
 import llamadb from "../..";
 import llamadb.pal.io.io;
 import llamadb.pal.net.net;
+import llamadb.pal.crypto.crypto;
 import llamadb.src.common.crc32c;
 import llamadb.src.common.codec;
 import llamadb.src.storage.page.page;
@@ -70,7 +71,7 @@ fn main() {
     }
 
     let host = if bind_all != 0 { "0.0.0.0" } else { "127.0.0.1" };
-    let auth_mode = if password.len > 0 { "md5" } else { "trust" };
+    let auth_mode = if password.len > 0 { "scram-sha-256" } else { "trust" };
     print("LlamaDB v0.1.0.0 server listening on ", host, ":", port, " (PG Wire v3, auth=", auth_mode, ", multi-client poll)");
     print("Database file: ", db_path);
     if db.wm.truncated_bytes > 0 {
