@@ -1,0 +1,38 @@
+# Build artifacts
+/build/
+/dist/
+/out/
+/bin/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+
+# Goose / local toolchain cache
+.goose/
+.cache/
+
+# Database runtime files
+*.ldb
+*.wal
+*.db
+*.db-wal
+*.db-shm
+/data/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
