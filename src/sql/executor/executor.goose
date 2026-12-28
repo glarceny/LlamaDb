@@ -1098,10 +1098,37 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             }
         }
 
-        // Scan left table (+ optional INNER / LEFT JOIN with right table)
-        var left_rows = load_table_rows(db, ti);
+        // Scan left table (+ optional O(log N) B+Tree fast path for single PK equality lookup)
         var combined: Row[>..] = [];
-        if st.has_join {
+        var used_pk_fast_path = false;
+        if !st.has_join && st.where_clause.has_where && st.where_clause.pred_count == 1
+            && st.where_clause.preds[0].op == sql_ast::OP_EQ
+            && st.where_clause.preds[0].val.kind == sql_ast::VAL_INT {
+            let p0 = st.where_clause.preds[0];
+            let pci = resolve_col(sch, p0.col_name[0..p0.col_len]);
+            if pci >= 0 && (db.cat.tables[ti].columns[pci].flags & catalog::FLAG_PRIMARY_KEY) != 0 {
+                let rp, rs, found = btree::search(db.bp, db.dm, db.cat.tables[ti].index_root_page, p0.val.int_val);
+                if found {
+                    let f, fok = buffer::fetch_page(db.bp, db.dm, rp);
+                    if fok {
+                        let raw, tok = page::get_tuple(buffer::frame_slice(db.bp, f), rs as i64);
+                        if tok {
+                            let row, dok = decode_tuple(raw, db.cat.tables[ti]);
+                            if dok && match_where_schema(row, sch, st.where_clause) {
+                                combined.push(row);
+                                used_pk_fast_path = true;
+                            }
+                        }
+                        buffer::unpin_page(db.bp, f, false);
+                    }
+                }
+            }
+        }
+        var left_rows: Row[>..] = [];
+        if !used_pk_fast_path {
+            left_rows = load_table_rows(db, ti);
+        }
+        if !used_pk_fast_path && st.has_join {
             var right_rows = load_table_rows(db, jti);
             let li = resolve_col(sch, st.join_left_col[0..st.join_left_len]);
             let ri_full = resolve_col(sch, st.join_right_col[0..st.join_right_len]);
@@ -1170,7 +1197,7 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
                     }
                 }
             }
-        } else {
+        } else if !used_pk_fast_path {
             for a in left_rows.len {
                 if match_where_schema(left_rows[a], sch, st.where_clause) {
                     combined.push(left_rows[a]);
