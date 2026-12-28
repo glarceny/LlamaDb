@@ -13,6 +13,24 @@ let MAX_COLS: i64 = 16;
 let MAX_TABLES: i64 = 64;
 let MAX_FKS: i64 = 4;
 let MAX_SEC_INDEXES: i64 = 4;
+let MAX_ROLES: i64 = 16;
+
+// Role privilege bitmask (table DML)
+let PRIV_SELECT: u8 = 1;
+let PRIV_INSERT: u8 = 2;
+let PRIV_UPDATE: u8 = 4;
+let PRIV_DELETE: u8 = 8;
+let PRIV_ALL: u8 = 15;
+
+struct RoleDef {
+    name: u8[64],
+    name_len: i64,
+    password: u8[64],
+    password_len: i64,
+    is_superuser: bool,
+    can_login: bool,
+    privs: u8,
+}
 
 // Column constraint flags (bitmask)
 let FLAG_NOT_NULL: u8 = 1;
@@ -68,6 +86,20 @@ struct TableDef {
 struct Catalog {
     tables: TableDef[64],
     table_count: i64,
+    roles: RoleDef[16],
+    role_count: i64,
+}
+
+fn empty_role() -> RoleDef {
+    return RoleDef {
+        name: [0; 64],
+        name_len: 0,
+        password: [0; 64],
+        password_len: 0,
+        is_superuser: false,
+        can_login: true,
+        privs: 0,
+    };
 }
 
 fn empty_sec_idx() -> SecondaryIndexDef {
@@ -106,6 +138,8 @@ fn create() -> Catalog {
     return Catalog {
         tables: [empty_table(); 64],
         table_count: 0,
+        roles: [empty_role(); 16],
+        role_count: 0,
     };
 }
 
@@ -140,6 +174,15 @@ fn str_eq_ci(a: const u8[:], b: const u8[:]) -> bool {
 fn find_table(cat: Catalog&, name: const u8[:]) -> i64 {
     for i in cat.table_count {
         if !cat.tables[i].dropped && str_eq_ci(cat.tables[i].name[0..cat.tables[i].name_len], name) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+fn find_role(cat: Catalog&, name: const u8[:]) -> i64 {
+    for i in cat.role_count {
+        if str_eq_ci(cat.roles[i].name[0..cat.roles[i].name_len], name) {
             return i;
         }
     }
@@ -282,6 +325,28 @@ fn save(cat: Catalog&, bp: buffer::BufferPool&, dm: disk::DiskManager&) -> bool 
                     payload.push(fk.on_delete);
                 }
             }
+        }
+    }
+
+    // Backward-compatible RBAC roles section tagged with magic "ROL1" (0x314C4F52).
+    if cat.role_count > 0 {
+        codec::put_u32le(tmp4[0..4], 0, 0x314C4F52);
+        for k in 4 { payload.push(tmp4[k]); }
+        codec::put_u32le(tmp4[0..4], 0, cat.role_count as u32);
+        for k in 4 { payload.push(tmp4[k]); }
+        for i in cat.role_count {
+            let rl = cat.roles[i];
+            codec::put_u32le(tmp4[0..4], 0, rl.name_len as u32);
+            for b in 4 { payload.push(tmp4[b]); }
+            for b in rl.name_len { payload.push(rl.name[b]); }
+            codec::put_u32le(tmp4[0..4], 0, rl.password_len as u32);
+            for b in 4 { payload.push(tmp4[b]); }
+            for b in rl.password_len { payload.push(rl.password[b]); }
+            var rflags: u8 = 0;
+            if rl.is_superuser { rflags = rflags | 1; }
+            if rl.can_login { rflags = rflags | 2; }
+            payload.push(rflags);
+            payload.push(rl.privs);
         }
     }
 
@@ -428,6 +493,40 @@ fn load(bp: buffer::BufferPool&, dm: disk::DiskManager&) -> Catalog, bool {
                         };
                         cat.tables[src_ti].fk_count = fk_n + 1;
                     }
+                }
+            }
+        }
+    }
+    // Optional backward-compatible RBAC roles section ("ROL1").
+    if pos + 8 <= raw.len && codec::get_u32le(raw, pos) == 0x314C4F52 {
+        pos = pos + 4;
+        let rcnt = codec::get_u32le(raw, pos) as i64;
+        pos = pos + 4;
+        if rcnt >= 0 && rcnt <= MAX_ROLES {
+            for _ in rcnt {
+                if pos + 4 > raw.len { break; }
+                let rnlen = codec::get_u32le(raw, pos) as i64; pos = pos + 4;
+                if rnlen < 0 || rnlen > MAX_NAME || pos + rnlen + 4 > raw.len {
+                    buffer::unpin_page(bp, f, false);
+                    return cat, false;
+                }
+                var rl = empty_role();
+                rl.name_len = copy_name(rl.name[0..MAX_NAME], raw[pos..pos + rnlen]);
+                pos = pos + rnlen;
+                let plen = codec::get_u32le(raw, pos) as i64; pos = pos + 4;
+                if plen < 0 || plen > MAX_NAME || pos + plen + 2 > raw.len {
+                    buffer::unpin_page(bp, f, false);
+                    return cat, false;
+                }
+                rl.password_len = copy_name(rl.password[0..MAX_NAME], raw[pos..pos + plen]);
+                pos = pos + plen;
+                let rflags = raw[pos]; pos = pos + 1;
+                rl.is_superuser = (rflags & 1) != 0;
+                rl.can_login = (rflags & 2) != 0;
+                rl.privs = raw[pos]; pos = pos + 1;
+                if cat.role_count < MAX_ROLES {
+                    cat.roles[cat.role_count] = rl;
+                    cat.role_count = cat.role_count + 1;
                 }
             }
         }

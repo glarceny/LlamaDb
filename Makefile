@@ -12,7 +12,7 @@ else
   TLS_LIBS :=
 endif
 
-.PHONY: all check test test-storage test-v0010 test-advanced test-v2 test-v3 test-v4 test-pgwire test-security test-real test-float test-index test-fk build-cli build-server clean
+.PHONY: all check test test-storage test-v0010 test-advanced test-v2 test-v3 test-v4 test-pgwire test-security test-real test-float test-index test-fk test-rbac build-cli build-server clean
 
 all: build-cli build-server test
 
@@ -98,7 +98,10 @@ test-index: build-server
 test-fk: build-server
 	python3 tests/integration/test_foreign_keys.py
 
-test: test-storage test-v0010 test-advanced test-v2 test-v3 test-v4 test-pgwire test-security test-real test-float test-index test-fk
+test-rbac: build-server
+	python3 tests/integration/test_rbac.py
+
+test: test-storage test-v0010 test-advanced test-v2 test-v3 test-v4 test-pgwire test-security test-real test-float test-index test-fk test-rbac
 
 clean:
 	rm -rf $(BUILD_DIR)

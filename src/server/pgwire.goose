@@ -400,8 +400,18 @@ fn handle_scram_sha256(cfd: i32, expected_password: const u8[:]) -> bool {
     return send_auth_sasl_final(cfd, server_final[0..server_final.len]);
 }
 
-// Performs PostgreSQL v3 startup handshake (SSLRequest -> 'N', SCRAM-SHA-256 auth).
-fn handle_startup(cfd: i32, conn_id: u32, expected_password: const u8[:]) -> bool {
+// Performs PostgreSQL v3 startup handshake (SSLRequest, SCRAM-SHA-256 auth w/ RBAC role lookup).
+fn handle_startup(
+    db: sql_exec::Database&,
+    cfd: i32,
+    conn_id: u32,
+    expected_password: const u8[:],
+    out_role: u8[64]&,
+    out_role_len: i64&,
+    out_is_super: bool&,
+) -> bool {
+    out_role_len = 0;
+    out_is_super = true;
     var hdr8: u8[8] = [0; 8];
     for _ in 4 {
         let n = pal_net::tcp_read_exact(cfd, hdr8[0..8]);
@@ -427,8 +437,27 @@ fn handle_startup(cfd: i32, conn_id: u32, expected_password: const u8[:]) -> boo
         for _ in rem { body.push(0); }
         if rem > 0 && pal_net::tcp_read_exact(cfd, body[0..rem]) != rem { return false; }
 
-        if expected_password.len > 0 {
-            if !handle_scram_sha256(cfd, expected_password) { return false; }
+        let uname = extract_startup_user(body[0..rem]);
+        let ridx = if uname.len > 0 { catalog::find_role(db.cat, uname[0..uname.len]) } else { -1 };
+        if ridx >= 0 {
+            let rl = db.cat.roles[ridx];
+            if !rl.can_login {
+                send_error(cfd, "28000", "role is not permitted to log in");
+                return false;
+            }
+            if rl.password_len > 0 {
+                if !handle_scram_sha256(cfd, rl.password[0..rl.password_len]) { return false; }
+            } else if expected_password.len > 0 {
+                if !handle_scram_sha256(cfd, expected_password) { return false; }
+            }
+            out_role_len = catalog::copy_name(out_role[0..64], rl.name[0..rl.name_len]);
+            out_is_super = rl.is_superuser;
+        } else {
+            if expected_password.len > 0 {
+                if !handle_scram_sha256(cfd, expected_password) { return false; }
+            }
+            out_role_len = catalog::copy_name(out_role[0..64], "llamadb");
+            out_is_super = true;
         }
         if !send_auth_ok(cfd) { return false; }
         if !send_param_status(cfd, "server_version", "16.0 (LlamaDB 0.1.2.0)") { return false; }
@@ -596,6 +625,9 @@ struct ClientState {
     prepared_len: i64,
     bound_sql: u8[2048],
     bound_len: i64,
+    role_name: u8[64],
+    role_len: i64,
+    role_is_super: bool,
 }
 
 fn empty_client() -> ClientState {
@@ -606,7 +638,36 @@ fn empty_client() -> ClientState {
         prepared_len: 0,
         bound_sql: [0; 2048],
         bound_len: 0,
+        role_name: [0; 64],
+        role_len: 0,
+        role_is_super: true,
     };
+}
+
+fn check_role_allowed(db: sql_exec::Database&, cs: const ClientState&, q: const u8[:]) -> bool {
+    if cs.role_is_super { return true; }
+    let ridx = catalog::find_role(db.cat, cs.role_name[0..cs.role_len]);
+    if ridx < 0 { return false; }
+    if db.cat.roles[ridx].is_superuser { return true; }
+    let privs = db.cat.roles[ridx].privs;
+    var lo: i64 = 0;
+    while lo < q.len && (q[lo] == ' ' || q[lo] == '\t' || q[lo] == '\n' || q[lo] == '\r') { lo = lo + 1; }
+    var hi = lo;
+    while hi < q.len && ((q[hi] >= 'a' && q[hi] <= 'z') || (q[hi] >= 'A' && q[hi] <= 'Z')) { hi = hi + 1; }
+    if hi <= lo { return true; }
+    let kw = q[lo..hi];
+    // Session / TX control commands are always allowed.
+    if catalog::str_eq_ci(kw, "BEGIN") || catalog::str_eq_ci(kw, "COMMIT") || catalog::str_eq_ci(kw, "ROLLBACK") ||
+       catalog::str_eq_ci(kw, "SAVEPOINT") || catalog::str_eq_ci(kw, "RELEASE") || catalog::str_eq_ci(kw, "SET") ||
+       catalog::str_eq_ci(kw, "RESET") || catalog::str_eq_ci(kw, "SHOW") || catalog::str_eq_ci(kw, "EXPLAIN") ||
+       catalog::str_eq_ci(kw, "DESCRIBE") || catalog::str_eq_ci(kw, "DISCARD") {
+        return true;
+    }
+    if catalog::str_eq_ci(kw, "SELECT") { return (privs & catalog::PRIV_SELECT) != 0; }
+    if catalog::str_eq_ci(kw, "INSERT") { return (privs & catalog::PRIV_INSERT) != 0; }
+    if catalog::str_eq_ci(kw, "UPDATE") { return (privs & catalog::PRIV_UPDATE) != 0; }
+    if catalog::str_eq_ci(kw, "DELETE") { return (privs & catalog::PRIV_DELETE) != 0; }
+    return false;
 }
 
 // Handles a single protocol message on an already-authenticated client socket.
@@ -698,11 +759,15 @@ fn handle_one_message(db: sql_exec::Database&, cs: ClientState&, tx_owner_fd: i3
                 while hi > lo && (query[hi - 1] == ' ' || query[hi - 1] == '\t' || query[hi - 1] == '\n' || query[hi - 1] == '\r') { hi = hi - 1; }
                 if hi > lo {
                     any_stmt = true;
-                    let was_active = db.tm.active;
-                    let res = sql_exec::execute_sql(db, query[lo..hi]);
-                    if !was_active && db.tm.active { tx_owner_fd = cfd; }
-                    if was_active && !db.tm.active && tx_owner_fd == cfd { tx_owner_fd = -1; }
-                    append_result(out, res);
+                    if !check_role_allowed(db, cs, query[lo..hi]) {
+                        append_error(out, "42501", "permission denied");
+                    } else {
+                        let was_active = db.tm.active;
+                        let res = sql_exec::execute_sql(db, query[lo..hi]);
+                        if !was_active && db.tm.active { tx_owner_fd = cfd; }
+                        if was_active && !db.tm.active && tx_owner_fd == cfd { tx_owner_fd = -1; }
+                        append_result(out, res);
+                    }
                 }
                 start = i + 1;
             }
@@ -787,6 +852,9 @@ fn handle_one_message(db: sql_exec::Database&, cs: ClientState&, tx_owner_fd: i3
         if cs.bound_len == 0 {
             return send_empty_query(cfd);
         }
+        if !check_role_allowed(db, cs, cs.bound_sql[0..cs.bound_len]) {
+            return send_error(cfd, "42501", "permission denied");
+        }
         let was_active = db.tm.active;
         let res = sql_exec::execute_sql(db, cs.bound_sql[0..cs.bound_len]);
         if !was_active && db.tm.active { tx_owner_fd = cfd; }
@@ -835,10 +903,15 @@ fn serve_forever(db: sql_exec::Database&, listen_fd: i32, expected_password: con
         if ready_mask[0] != 0 && client_count < MAX_CLIENTS {
             let cfd = pal_net::tcp_accept(listen_fd);
             if cfd >= 0 {
-                if handle_startup(cfd, conn_id, expected_password) {
+                var rname: u8[64] = [0; 64];
+                var rlen: i64 = 0;
+                var ris_sup = true;
+                if handle_startup(db, cfd, conn_id, expected_password, rname, rlen, ris_sup) {
                     var cs = empty_client();
                     cs.cfd = cfd;
                     cs.conn_id = conn_id;
+                    cs.role_len = catalog::copy_name(cs.role_name[0..64], rname[0..rlen]);
+                    cs.role_is_super = ris_sup;
                     clients[client_count] = cs;
                     client_count = client_count + 1;
                     conn_id = conn_id + 1;

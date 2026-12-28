@@ -4,6 +4,9 @@ All notable changes to **LlamaDB** are documented in this file.
 
 ## [Unreleased] (on top of v0.1.2.0)
 ### Added
+- **Persistent Multi-User RBAC (`CREATE/ALTER/DROP ROLE`, `GRANT/REVOKE`, `"ROL1"` catalog):**
+  - Supports up to 16 persistent roles (`SUPERUSER`/`NOSUPERUSER`, `LOGIN`/`NOLOGIN`, per-role `PASSWORD`, and `SELECT`/`INSERT`/`UPDATE`/`DELETE`/`ALL` privilege bitmask) saved in backward-compatible `"ROL1"` (`0x314C4F52`) catalog trailer.
+  - Per-connection `SCRAM-SHA-256` role authentication in `pgwire.goose`, default-deny privilege enforcement (PG error `42501 permission denied`), live `psql \du` reflection, and `tests/integration/test_rbac.py` (`make test-rbac`).
 - **Arithmetic expressions in `UPDATE SET` (`col = <col2> (+ | - | * | /) <number>`):**
   - Added `TOK_PLUS`, `TOK_MINUS`, and `TOK_SLASH` tokens in `lexer.goose`, `ARITH_*` fields on `SetAssign` in `ast.goose`, and parser/evaluator support in `parser.goose` & `executor.goose`.
   - Supports `INT64` and `FLOAT64` promotion, SQL-standard `NULL` propagation, and atomic `"division by zero"` rejection without partial writes.

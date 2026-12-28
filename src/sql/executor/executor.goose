@@ -3291,8 +3291,8 @@ fn try_pg_compat(db: Database&, sql: const u8[:]) -> QueryResult, bool {
             r.values[0].text_len = catalog::copy_name(r.values[0].text[0..sql_ast::MAX_TEXT], "llamadb");
             r.values[1] = sql_ast::bool_value(true);
             r.values[2] = sql_ast::bool_value(true);
-            r.values[3] = sql_ast::bool_value(false);
-            r.values[4] = sql_ast::bool_value(false);
+            r.values[3] = sql_ast::bool_value(true);
+            r.values[4] = sql_ast::bool_value(true);
             r.values[5] = sql_ast::bool_value(true);
             r.values[6] = sql_ast::int_value(32);
             r.values[7] = sql_ast::null_value();
@@ -3300,7 +3300,24 @@ fn try_pg_compat(db: Database&, sql: const u8[:]) -> QueryResult, bool {
             r.values[9] = sql_ast::bool_value(false);
             r.val_count = 10;
             res.rows.push(r);
-            res.affected = 1;
+            for ri in db.cat.role_count {
+                let rl = db.cat.roles[ri];
+                var rr = empty_row(ri + 1);
+                rr.values[0] = sql_ast::empty_value(); rr.values[0].kind = sql_ast::VAL_TEXT;
+                rr.values[0].text_len = catalog::copy_name(rr.values[0].text[0..sql_ast::MAX_TEXT], rl.name[0..rl.name_len]);
+                rr.values[1] = sql_ast::bool_value(rl.is_superuser);
+                rr.values[2] = sql_ast::bool_value(true);
+                rr.values[3] = sql_ast::bool_value(rl.is_superuser);
+                rr.values[4] = sql_ast::bool_value(rl.is_superuser);
+                rr.values[5] = sql_ast::bool_value(rl.can_login);
+                rr.values[6] = sql_ast::int_value(32);
+                rr.values[7] = sql_ast::null_value();
+                rr.values[8] = sql_ast::bool_value(false);
+                rr.values[9] = sql_ast::bool_value(false);
+                rr.val_count = 10;
+                res.rows.push(rr);
+            }
+            res.affected = res.rows.len;
             return res, true;
         }
         if fp_contains_ci(sql, "PG_CATALOG.PG_CLASS") && fp_contains_ci(sql, "PG_NAMESPACE") {
@@ -3561,9 +3578,193 @@ fn try_exec_index_ddl(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     return err_msg(""), false;
 }
 
+// Persistent RBAC DDL: CREATE/ALTER/DROP ROLE, GRANT/REVOKE.
+fn parse_priv_mask(sql: const u8[:], pos: i64&) -> u8, bool {
+    var mask: u8 = 0;
+    while true {
+        if fp_eat_kw(sql, pos, "ALL") {
+            let _ = fp_eat_kw(sql, pos, "PRIVILEGES");
+            mask = catalog::PRIV_ALL;
+        } else if fp_eat_kw(sql, pos, "SELECT") {
+            mask = mask | catalog::PRIV_SELECT;
+        } else if fp_eat_kw(sql, pos, "INSERT") {
+            mask = mask | catalog::PRIV_INSERT;
+        } else if fp_eat_kw(sql, pos, "UPDATE") {
+            mask = mask | catalog::PRIV_UPDATE;
+        } else if fp_eat_kw(sql, pos, "DELETE") {
+            mask = mask | catalog::PRIV_DELETE;
+        } else {
+            return 0, false;
+        }
+        fp_skip_ws(sql, pos);
+        if pos < sql.len && sql[pos] == ',' {
+            pos = pos + 1;
+            continue;
+        }
+        break;
+    }
+    return mask, true;
+}
+
+fn try_exec_rbac_ddl(db: Database&, sql: const u8[:]) -> QueryResult, bool {
+    var pos: i64 = 0;
+    if fp_eat_kw(sql, pos, "CREATE") {
+        if !fp_eat_kw(sql, pos, "ROLE") && !fp_eat_kw(sql, pos, "USER") {
+            return err_msg(""), false;
+        }
+        if db.tm.active { return err_msg("CREATE ROLE cannot run inside a transaction block"), true; }
+        let r0, r1, rok = fp_read_ident(sql, pos);
+        if !rok { return err_msg("expected role name"), true; }
+        let rname = sql[r0..r1];
+        if catalog::str_eq_ci(rname, "llamadb") || catalog::find_role(db.cat, rname) >= 0 {
+            return err_msg("role already exists"), true;
+        }
+        if db.cat.role_count >= catalog::MAX_ROLES {
+            return err_msg("maximum role limit reached (16)"), true;
+        }
+        var rl = catalog::empty_role();
+        rl.name_len = catalog::copy_name(rl.name[0..64], rname);
+        rl.can_login = true;
+        let _ = fp_eat_kw(sql, pos, "WITH");
+        while true {
+            fp_skip_ws(sql, pos);
+            if pos >= sql.len || sql[pos] == ';' { break; }
+            if fp_eat_kw(sql, pos, "SUPERUSER") { rl.is_superuser = true; rl.privs = catalog::PRIV_ALL; }
+            else if fp_eat_kw(sql, pos, "NOSUPERUSER") { rl.is_superuser = false; }
+            else if fp_eat_kw(sql, pos, "LOGIN") { rl.can_login = true; }
+            else if fp_eat_kw(sql, pos, "NOLOGIN") { rl.can_login = false; }
+            else if fp_eat_kw(sql, pos, "PASSWORD") {
+                fp_skip_ws(sql, pos);
+                if pos >= sql.len || sql[pos] != '\'' { return err_msg("expected quoted password"), true; }
+                pos = pos + 1;
+                let p0 = pos;
+                while pos < sql.len && sql[pos] != '\'' { pos = pos + 1; }
+                if pos >= sql.len || pos - p0 > 64 { return err_msg("invalid password literal"), true; }
+                rl.password_len = catalog::copy_name(rl.password[0..64], sql[p0..pos]);
+                pos = pos + 1;
+            } else {
+                return err_msg("unexpected option in CREATE ROLE"), true;
+            }
+        }
+        db.cat.roles[db.cat.role_count] = rl;
+        db.cat.role_count = db.cat.role_count + 1;
+        catalog::save(db.cat, db.bp, db.dm);
+        buffer::flush_all(db.bp, db.dm);
+        return ok_msg("CREATE ROLE", 0), true;
+    }
+    pos = 0;
+    if fp_eat_kw(sql, pos, "ALTER") {
+        if !fp_eat_kw(sql, pos, "ROLE") && !fp_eat_kw(sql, pos, "USER") {
+            return err_msg(""), false;
+        }
+        if db.tm.active { return err_msg("ALTER ROLE cannot run inside a transaction block"), true; }
+        let r0, r1, rok = fp_read_ident(sql, pos);
+        if !rok { return err_msg("expected role name"), true; }
+        let ridx = catalog::find_role(db.cat, sql[r0..r1]);
+        if ridx < 0 { return err_msg("role does not exist"), true; }
+        let _ = fp_eat_kw(sql, pos, "WITH");
+        while true {
+            fp_skip_ws(sql, pos);
+            if pos >= sql.len || sql[pos] == ';' { break; }
+            if fp_eat_kw(sql, pos, "SUPERUSER") { db.cat.roles[ridx].is_superuser = true; db.cat.roles[ridx].privs = catalog::PRIV_ALL; }
+            else if fp_eat_kw(sql, pos, "NOSUPERUSER") { db.cat.roles[ridx].is_superuser = false; }
+            else if fp_eat_kw(sql, pos, "LOGIN") { db.cat.roles[ridx].can_login = true; }
+            else if fp_eat_kw(sql, pos, "NOLOGIN") { db.cat.roles[ridx].can_login = false; }
+            else if fp_eat_kw(sql, pos, "PASSWORD") {
+                fp_skip_ws(sql, pos);
+                if pos >= sql.len || sql[pos] != '\'' { return err_msg("expected quoted password"), true; }
+                pos = pos + 1;
+                let p0 = pos;
+                while pos < sql.len && sql[pos] != '\'' { pos = pos + 1; }
+                if pos >= sql.len || pos - p0 > 64 { return err_msg("invalid password literal"), true; }
+                db.cat.roles[ridx].password_len = catalog::copy_name(db.cat.roles[ridx].password[0..64], sql[p0..pos]);
+                pos = pos + 1;
+            } else {
+                return err_msg("unexpected option in ALTER ROLE"), true;
+            }
+        }
+        catalog::save(db.cat, db.bp, db.dm);
+        buffer::flush_all(db.bp, db.dm);
+        return ok_msg("ALTER ROLE", 0), true;
+    }
+    pos = 0;
+    if fp_eat_kw(sql, pos, "DROP") {
+        if !fp_eat_kw(sql, pos, "ROLE") && !fp_eat_kw(sql, pos, "USER") {
+            return err_msg(""), false;
+        }
+        if db.tm.active { return err_msg("DROP ROLE cannot run inside a transaction block"), true; }
+        var if_ex = false;
+        if fp_eat_kw(sql, pos, "IF") {
+            if !fp_eat_kw(sql, pos, "EXISTS") { return err_msg("expected EXISTS after IF"), true; }
+            if_ex = true;
+        }
+        let r0, r1, rok = fp_read_ident(sql, pos);
+        if !rok { return err_msg("expected role name"), true; }
+        let rname = sql[r0..r1];
+        if catalog::str_eq_ci(rname, "llamadb") {
+            return err_msg("cannot drop bootstrap superuser role llamadb"), true;
+        }
+        let ridx = catalog::find_role(db.cat, rname);
+        if ridx < 0 {
+            if if_ex { return ok_msg("DROP ROLE", 0), true; }
+            return err_msg("role does not exist"), true;
+        }
+        var w = ridx;
+        while w + 1 < db.cat.role_count {
+            db.cat.roles[w] = db.cat.roles[w + 1];
+            w = w + 1;
+        }
+        db.cat.role_count = db.cat.role_count - 1;
+        db.cat.roles[db.cat.role_count] = catalog::empty_role();
+        catalog::save(db.cat, db.bp, db.dm);
+        buffer::flush_all(db.bp, db.dm);
+        return ok_msg("DROP ROLE", 0), true;
+    }
+    pos = 0;
+    if fp_eat_kw(sql, pos, "GRANT") || fp_eat_kw(sql, pos, "REVOKE") {
+        let is_grant = sql[0] == 'G' || sql[0] == 'g';
+        let mask, mok = parse_priv_mask(sql, pos);
+        if !mok { return err_msg("expected SELECT, INSERT, UPDATE, DELETE, or ALL"), true; }
+        if !fp_eat_kw(sql, pos, "ON") { return err_msg("expected ON"), true; }
+        if fp_eat_kw(sql, pos, "ALL") {
+            if !fp_eat_kw(sql, pos, "TABLES") { return err_msg("expected TABLES after ON ALL"), true; }
+            if fp_eat_kw(sql, pos, "IN") {
+                if !fp_eat_kw(sql, pos, "SCHEMA") { return err_msg("expected SCHEMA"), true; }
+                let _, _, sok = fp_read_ident(sql, pos);
+                if !sok { return err_msg("expected schema name"), true; }
+            }
+        } else {
+            let _ = fp_eat_kw(sql, pos, "TABLE");
+            let _, _, tok = fp_read_ident(sql, pos);
+            if !tok { return err_msg("expected table name"), true; }
+        }
+        let prep_kw = if is_grant { "TO" } else { "FROM" };
+        if !fp_eat_kw(sql, pos, prep_kw) {
+            return err_msg("expected TO/FROM role"), true;
+        }
+        let r0, r1, rok = fp_read_ident(sql, pos);
+        if !rok { return err_msg("expected role name"), true; }
+        let ridx = catalog::find_role(db.cat, sql[r0..r1]);
+        if ridx < 0 { return err_msg("role does not exist"), true; }
+        if is_grant {
+            db.cat.roles[ridx].privs = db.cat.roles[ridx].privs | mask;
+        } else {
+            db.cat.roles[ridx].privs = db.cat.roles[ridx].privs & (mask ^ 0xFF);
+        }
+        catalog::save(db.cat, db.bp, db.dm);
+        buffer::flush_all(db.bp, db.dm);
+        return ok_msg(if is_grant { "GRANT" } else { "REVOKE" }, 0), true;
+    }
+    return err_msg(""), false;
+}
+
 fn execute_sql(db: Database&, sql: const u8[:]) -> QueryResult {
     if sql.len >= 4 {
         let c0 = sql[0];
+        if c0 == 'C' || c0 == 'c' || c0 == 'A' || c0 == 'a' || c0 == 'D' || c0 == 'd' || c0 == 'G' || c0 == 'g' || c0 == 'R' || c0 == 'r' {
+            let rres, rhit = try_exec_rbac_ddl(db, sql);
+            if rhit { return rres; }
+        }
         if c0 == 'S' || c0 == 's' {
             let r, hit = try_fast_pk_select(db, sql);
             if hit { return r; }
