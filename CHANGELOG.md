@@ -24,7 +24,7 @@ All notable changes to **LlamaDB** are documented in this file.
 - Added 128-slot direct-mapped O(1) lookup cache inside `buffer::BufferPool`.
 - Coalesced PG Wire v3 `RowDescription` + `DataRow` + `CommandComplete` + `ReadyForQuery` into a single `send()` syscall.
 - Measured results (500 rows, 1 TX): embedded INSERT **51,238/s** (9.76 ms, **~2.0× faster than SQLite**), embedded Point SELECT **5.78 µs p50 / 6.01 µs p95 / 14.4 µs p99** (**~5–30× faster than SQLite**), TCP INSERT **6,057/s** (22.5× vs initial `269/s`), TCP Point SELECT **0.15 ms p50**.
-- Added zero-allocation OLTP fast paths (`try_fast_insert`, `try_fast_pk_select`) in `executor.goose` bypassing the ~38 KB `Statement` struct `memset`/`memcpy` while keeping full constraints, WAL, undo, and MVCC snapshot visibility (falls back cleanly to `sql_parser::parse()` on any non-trivial SQL).
+- Added zero-allocation OLTP fast paths (`try_fast_insert`, `try_fast_pk_select`, `try_fast_agg`) in `executor.goose` bypassing the ~38 KB `Statement` struct and ~4.5 KB per-row `Row` struct while keeping full constraints, WAL, undo, and MVCC snapshot visibility. Full 500-row `SUM` scan improved **167.3×** (`5.69 ms` → **`33.98 µs`**); embedded Point `SELECT` p50 reached **`4.31 µs`**.
 
 ## [0.1.0.0] — 2026-12-28
 ### Added
