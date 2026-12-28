@@ -336,6 +336,11 @@ fn parse_create_table(p: Parser&, toks: const sql_lexer::Token[:]) -> sql_ast::S
             } else if eat_kw(p, toks, "NOT") {
                 if !expect_kw(p, toks, "NULL", "expected NULL after NOT") { return st, false; }
                 spec.flags = spec.flags | catalog::FLAG_NOT_NULL;
+            } else if eat_kw(p, toks, "DEFAULT") {
+                let dv, dok = parse_value(p, toks);
+                if !dok { return st, false; }
+                spec.has_default = true;
+                spec.default_val = dv;
             } else if eat_kw(p, toks, "REFERENCES") {
                 let rt = cur(p, toks);
                 if rt.kind != sql_lexer::TOK_IDENT { fail(p, "expected referenced table name"); return st, false; }

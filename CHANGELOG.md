@@ -4,6 +4,9 @@ All notable changes to **LlamaDB** are documented in this file.
 
 ## [Unreleased] (on top of v0.1.4.0)
 ### Added
+- **Persistent column `DEFAULT` values (`CREATE TABLE ... DEFAULT <literal>`, `"DEF1"` catalog):**
+  - Supports `INT64`, `FLOAT64` (incl. `INT→FLOAT` coercion), `TEXT` (up to 64 B), `BOOL`, and `NULL` defaults persisted in backward-compatible `"DEF1"` (`0x31464544`) catalog trailer.
+  - Validates default type compatibility at `CREATE TABLE` time and applies defaults automatically to omitted columns in `INSERT INTO tbl (cols...) VALUES (...)`.
 - **Observability & Introspection views (`SHOW ROLES;`, `SHOW FOREIGN KEYS;`, `pg_stat_user_tables`, `pg_stat_database`):**
   - `SHOW ROLES;` reports bootstrap & persistent RBAC roles (`superuser`, `can_login`, `global_privs`, `scram_verifier`).
   - `SHOW FOREIGN KEYS;` lists active referential constraints (`child_table`, `child_col`, `parent_table`, `parent_col`, `on_delete`).

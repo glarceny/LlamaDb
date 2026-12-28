@@ -62,6 +62,16 @@ struct SecondaryIndexDef {
     unique: bool,
 }
 
+struct ColumnDefault {
+    col_idx: i64,     // -1 = unused
+    kind: u8,         // 0=none, 1=INT, 2=TEXT, 3=BOOL, 4=NULL, 5=FLOAT
+    int_val: i64,
+    float_val: f64,
+    bool_val: bool,
+    text: u8[64],
+    text_len: i64,
+}
+
 struct ColumnDef {
     name: u8[64],
     name_len: i64,
@@ -84,6 +94,9 @@ struct TableDef {
     // Persistent secondary B+Tree indexes (up to MAX_SEC_INDEXES=4 per table).
     sec_idxs: SecondaryIndexDef[4],
     sec_idx_count: i64,
+    // Per-column DEFAULT values (up to 4 per table, persisted in "DEF1" trailer).
+    defaults: ColumnDefault[4],
+    default_count: i64,
     // Persistent FOREIGN KEY definitions (saved in backward-compatible "FK01" trailer).
     fks: ForeignKeyDef[4],
     fk_count: i64,
@@ -120,6 +133,10 @@ fn empty_fk() -> ForeignKeyDef {
     return ForeignKeyDef { col_idx: -1, ref_tbl_idx: -1, ref_col_idx: -1, on_delete: FK_ON_DELETE_RESTRICT };
 }
 
+fn empty_default() -> ColumnDefault {
+    return ColumnDefault { col_idx: -1, kind: 0, int_val: 0, float_val: 0.0, bool_val: false, text: [0; 64], text_len: 0 };
+}
+
 fn empty_col() -> ColumnDef {
     return ColumnDef { name: [0; 64], name_len: 0, col_type: COL_INT, flags: 0 };
 }
@@ -139,6 +156,8 @@ fn empty_table() -> TableDef {
         dropped: false,
         sec_idxs: [empty_sec_idx(); 4],
         sec_idx_count: 0,
+        defaults: [empty_default(); 4],
+        default_count: 0,
         fks: [empty_fk(); 4],
         fk_count: 0,
     };
@@ -390,6 +409,44 @@ fn save(cat: Catalog&, bp: buffer::BufferPool&, dm: disk::DiskManager&) -> bool 
         }
     }
 
+    // Backward-compatible per-column DEFAULT values section ("DEF1" = 0x31464544).
+    var def_cnt: u32 = 0;
+    for t in cat.table_count {
+        if !cat.tables[t].dropped {
+            def_cnt = def_cnt + (cat.tables[t].default_count as u32);
+        }
+    }
+    if def_cnt > 0 {
+        codec::put_u32le(tmp4[0..4], 0, 0x31464544);
+        for b in 4 { payload.push(tmp4[b]); }
+        codec::put_u32le(tmp4[0..4], 0, def_cnt);
+        for b in 4 { payload.push(tmp4[b]); }
+        for t in cat.table_count {
+            if cat.tables[t].dropped { continue; }
+            for k in cat.tables[t].default_count {
+                let d = cat.tables[t].defaults[k];
+                codec::put_u32le(tmp4[0..4], 0, remap[t] as u32);
+                for b in 4 { payload.push(tmp4[b]); }
+                codec::put_u32le(tmp4[0..4], 0, d.col_idx as u32);
+                for b in 4 { payload.push(tmp4[b]); }
+                payload.push(d.kind);
+                if d.kind == 1 {
+                    codec::put_u64le(tmp8[0..8], 0, d.int_val as! u64);
+                    for b in 8 { payload.push(tmp8[b]); }
+                } else if d.kind == 5 {
+                    codec::put_u64le(tmp8[0..8], 0, pal_io::f64_to_u64(d.float_val));
+                    for b in 8 { payload.push(tmp8[b]); }
+                } else if d.kind == 3 {
+                    payload.push(if d.bool_val { 1 } else { 0 });
+                } else if d.kind == 2 {
+                    codec::put_u32le(tmp4[0..4], 0, d.text_len as u32);
+                    for b in 4 { payload.push(tmp4[b]); }
+                    for b in d.text_len { payload.push(d.text[b]); }
+                }
+            }
+        }
+    }
+
     if dm.catalog_root_page == 0 {
         let f, pid, ok = buffer::new_page(bp, dm, page::TYPE_META);
         if !ok { return false; }
@@ -589,6 +646,45 @@ fn load(bp: buffer::BufferPool&, dm: disk::DiskManager&) -> Catalog, bool {
                 let pmask = raw[pos]; pos = pos + 1;
                 if r_i >= 0 && r_i < cat.role_count && t_i >= 0 && t_i < cat.table_count {
                     cat.roles[r_i].table_privs[t_i] = pmask;
+                }
+            }
+        }
+    }
+    // Optional per-column DEFAULT values section ("DEF1").
+    if pos + 8 <= raw.len && codec::get_u32le(raw, pos) == 0x31464544 {
+        pos = pos + 4;
+        let dcnt = codec::get_u32le(raw, pos) as i64;
+        pos = pos + 4;
+        if dcnt >= 0 && dcnt <= MAX_TABLES * 4 {
+            for _ in dcnt {
+                if pos + 9 > raw.len {
+                    buffer::unpin_page(bp, f, false);
+                    return cat, false;
+                }
+                let t_i = codec::get_u32le(raw, pos) as i64; pos = pos + 4;
+                let c_i = codec::get_u32le(raw, pos) as i64; pos = pos + 4;
+                let dkind = raw[pos]; pos = pos + 1;
+                var d = empty_default();
+                d.col_idx = c_i;
+                d.kind = dkind;
+                if dkind == 1 {
+                    if pos + 8 > raw.len { buffer::unpin_page(bp, f, false); return cat, false; }
+                    d.int_val = codec::get_u64le(raw, pos) as! i64; pos = pos + 8;
+                } else if dkind == 5 {
+                    if pos + 8 > raw.len { buffer::unpin_page(bp, f, false); return cat, false; }
+                    d.float_val = pal_io::u64_to_f64(codec::get_u64le(raw, pos)); pos = pos + 8;
+                } else if dkind == 3 {
+                    if pos + 1 > raw.len { buffer::unpin_page(bp, f, false); return cat, false; }
+                    d.bool_val = raw[pos] != 0; pos = pos + 1;
+                } else if dkind == 2 {
+                    if pos + 4 > raw.len { buffer::unpin_page(bp, f, false); return cat, false; }
+                    let tlen = codec::get_u32le(raw, pos) as i64; pos = pos + 4;
+                    if tlen < 0 || tlen > 64 || pos + tlen > raw.len { buffer::unpin_page(bp, f, false); return cat, false; }
+                    d.text_len = copy_name(d.text[0..64], raw[pos..pos + tlen]); pos = pos + tlen;
+                }
+                if t_i >= 0 && t_i < cat.table_count && c_i >= 0 && c_i < cat.tables[t_i].col_count && cat.tables[t_i].default_count < 4 {
+                    cat.tables[t_i].defaults[cat.tables[t_i].default_count] = d;
+                    cat.tables[t_i].default_count = cat.tables[t_i].default_count + 1;
                 }
             }
         }

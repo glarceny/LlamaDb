@@ -140,7 +140,16 @@ def main():
             assert "items|498|" in st_tbl and "metrics|3|" in st_tbl, st_tbl
             st_db = run_psql("SELECT * FROM pg_stat_database;").stdout
             assert st_db.startswith("llamadb|"), st_db
-            ok("native FLOAT64 (INT->FLOAT, SUM=29.75), SHOW ALL/ROLES/FOREIGN KEYS, pg_stat_*, and DUMP float verified")
+            # 6d. Persistent column DEFAULT values ("DEF1")
+            assert run_psql("CREATE TABLE profiles (id INT PRIMARY KEY, name TEXT NOT NULL, role TEXT DEFAULT 'member', active BOOL DEFAULT TRUE, score INT DEFAULT 10, rating FLOAT DEFAULT 2.5);").returncode == 0
+            assert run_psql("CREATE TABLE bad_def (id INT PRIMARY KEY, n INT DEFAULT 'oops');").returncode != 0
+            assert run_psql("INSERT INTO profiles (id, name) VALUES (1, 'Budi');").returncode == 0
+            assert run_psql("INSERT INTO profiles (id, name, role, score) VALUES (2, 'Sari', 'admin', 99);").returncode == 0
+            p1 = run_psql("SELECT name, role, active, score, rating FROM profiles WHERE id = 1;").stdout.strip()
+            assert p1.startswith("Budi|member|t|10|2.5"), p1
+            p2 = run_psql("SELECT name, role, active, score, rating FROM profiles WHERE id = 2;").stdout.strip()
+            assert p2.startswith("Sari|admin|t|99|2.5"), p2
+            ok("native FLOAT64, SHOW ALL/ROLES/FOREIGN KEYS, pg_stat_*, DEFAULT (DEF1), and DUMP verified")
         finally:
             proc.terminate()
             proc.wait(timeout=5)
@@ -155,7 +164,11 @@ def main():
             assert run_psql("SELECT COUNT(*) FROM items;").stdout.strip() == "498"
             assert run_psql("SELECT id, name FROM items WHERE id = 500;").stdout.strip() == "500|item_500"
             assert run_psql("SELECT id FROM items WHERE id = 250;").stdout.strip() == ""
-            ok("all 498 rows & deletions survive full server restart over TLS 1.3")
+            # Verify DEFAULT ("DEF1") persists across restart
+            assert run_psql("INSERT INTO profiles (id, name) VALUES (3, 'Andi');").returncode == 0
+            p3 = run_psql("SELECT name, role, active, score, rating FROM profiles WHERE id = 3;").stdout.strip()
+            assert p3.startswith("Andi|member|t|10|2.5"), p3
+            ok("all 498 rows, deletions, and DEFAULT (DEF1) survive full server restart over TLS 1.3")
         finally:
             proc2.terminate()
             proc2.wait(timeout=5)

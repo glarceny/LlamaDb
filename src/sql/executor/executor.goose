@@ -1353,6 +1353,36 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             tbl.columns[i].name_len = catalog::copy_name(tbl.columns[i].name[0..catalog::MAX_NAME], st.col_specs[i].name[0..st.col_specs[i].name_len]);
             tbl.columns[i].col_type = st.col_specs[i].col_type;
             tbl.columns[i].flags = st.col_specs[i].flags;
+            if st.col_specs[i].has_default {
+                if tbl.default_count >= 4 {
+                    return err_msg("too many DEFAULT constraints on table (max 4)");
+                }
+                var dv = st.col_specs[i].default_val;
+                let ct = tbl.columns[i].col_type;
+                if ct == catalog::COL_FLOAT && dv.kind == sql_ast::VAL_INT {
+                    dv = sql_ast::float_value(dv.int_val);
+                }
+                let dm = (ct == catalog::COL_INT && dv.kind == sql_ast::VAL_INT)
+                    || (ct == catalog::COL_TEXT && dv.kind == sql_ast::VAL_TEXT)
+                    || (ct == catalog::COL_BOOL && dv.kind == sql_ast::VAL_BOOL)
+                    || (ct == catalog::COL_FLOAT && dv.kind == sql_ast::VAL_FLOAT)
+                    || (dv.kind == sql_ast::VAL_NULL);
+                if !dm { return err_msg("DEFAULT value type mismatch"); }
+                if dv.kind == sql_ast::VAL_TEXT && dv.text_len > 64 {
+                    return err_msg("DEFAULT text literal exceeds 64 byte limit");
+                }
+                var cd = catalog::empty_default();
+                cd.col_idx = i;
+                cd.kind = dv.kind;
+                cd.int_val = dv.int_val;
+                cd.float_val = dv.float_val;
+                cd.bool_val = dv.bool_val;
+                if dv.kind == sql_ast::VAL_TEXT {
+                    cd.text_len = catalog::copy_name(cd.text[0..64], dv.text[0..dv.text_len]);
+                }
+                tbl.defaults[tbl.default_count] = cd;
+                tbl.default_count = tbl.default_count + 1;
+            }
         }
         // Validate and attach FOREIGN KEY constraints.
         for i in st.col_spec_count {
@@ -1422,6 +1452,21 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         if st.insert_col_count > 0 {
             if st.insert_col_count != st.value_count {
                 return err_msg("INSERT column list length does not match VALUES length");
+            }
+            // Pre-populate omitted columns with stored DEFAULT values ("DEF1").
+            for di in db.cat.tables[ti].default_count {
+                let d = db.cat.tables[ti].defaults[di];
+                if d.col_idx >= 0 && d.col_idx < cc {
+                    var dv = sql_ast::null_value();
+                    dv.kind = d.kind;
+                    dv.int_val = d.int_val;
+                    dv.float_val = d.float_val;
+                    dv.bool_val = d.bool_val;
+                    if d.kind == sql_ast::VAL_TEXT {
+                        dv.text_len = catalog::copy_name(dv.text[0..sql_ast::MAX_TEXT], d.text[0..d.text_len]);
+                    }
+                    row_vals[d.col_idx] = dv;
+                }
             }
             for i in st.insert_col_count {
                 let ci = catalog::find_column(db.cat.tables[ti], st.insert_cols[i].data[0..st.insert_cols[i].len]);

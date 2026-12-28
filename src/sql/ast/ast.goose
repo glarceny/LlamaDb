@@ -124,6 +124,8 @@ struct ColSpec {
     fk_col: u8[64],
     fk_col_len: i64,
     fk_on_delete: u8,
+    has_default: bool,
+    default_val: Value,
 }
 
 struct Statement {
@@ -249,6 +251,8 @@ fn empty_col_spec() -> ColSpec {
         fk_col: [0; 64],
         fk_col_len: 0,
         fk_on_delete: 0,
+        has_default: false,
+        default_val: null_value(),
     };
 }
 
