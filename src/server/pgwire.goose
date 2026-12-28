@@ -138,13 +138,52 @@ fn send_result(cfd: i32, res: const sql_exec::QueryResult&) -> bool {
     return send_cmd_complete(cfd, tag);
 }
 
-fn send_auth_cleartext_request(cfd: i32) -> bool {
+fn send_auth_md5_request(cfd: i32, salt: const u8[:]) -> bool {
     var p: u8[>..] = [];
-    push_u32be(p, 3); // AuthenticationCleartextPassword
+    push_u32be(p, 5); // AuthenticationMD5Password (no plaintext password over TCP)
+    for i in 4 { p.push(salt[i]); }
     return send_msg(cfd, 'R', p[0..p.len]);
 }
 
-// Performs PostgreSQL v3 startup handshake (SSLRequest -> 'N', optional password auth).
+// Extracts `user` parameter value from PG v3 StartupMessage body.
+fn extract_startup_user(body: const u8[:]) -> u8[>..] {
+    var user: u8[>..] = [];
+    var pos: i64 = 0;
+    while pos < body.len && body[pos] != 0 {
+        let kend = find_cstr_end(body, pos);
+        let vstart = kend + 1;
+        if vstart >= body.len { break; }
+        let vend = find_cstr_end(body, vstart);
+        if catalog::str_eq(body[pos..kend], "user") {
+            for k in vstart..vend { user.push(body[k]); }
+            return user;
+        }
+        pos = vend + 1;
+    }
+    return user;
+}
+
+// Computes PG v3 expected MD5 response: "md5" + md5(md5(password + user) + salt).
+fn compute_pg_md5(password: const u8[:], user: const u8[:], salt: const u8[:]) -> u8[>..] {
+    var inner_in: u8[>..] = [];
+    inner_in.append(password);
+    inner_in.append(user);
+    var inner_hex: u8[32] = [0; 32];
+    pal_net::md5_hex(inner_in[0..inner_in.len], inner_hex[0..32]);
+
+    var outer_in: u8[>..] = [];
+    for i in 32 { outer_in.push(inner_hex[i]); }
+    for i in 4 { outer_in.push(salt[i]); }
+    var outer_hex: u8[32] = [0; 32];
+    pal_net::md5_hex(outer_in[0..outer_in.len], outer_hex[0..32]);
+
+    var expected: u8[>..] = [];
+    expected.append("md5");
+    for i in 32 { expected.push(outer_hex[i]); }
+    return expected;
+}
+
+// Performs PostgreSQL v3 startup handshake (SSLRequest -> 'N', MD5 password auth).
 fn handle_startup(cfd: i32, conn_id: u32, expected_password: const u8[:]) -> bool {
     var hdr8: u8[8] = [0; 8];
     for _ in 4 {
@@ -161,13 +200,19 @@ fn handle_startup(cfd: i32, conn_id: u32, expected_password: const u8[:]) -> boo
             return false;
         }
         let rem = msg_len - 8;
-        if rem > 0 {
-            var body: u8[>..] = [];
-            for _ in rem { body.push(0); }
-            if pal_net::tcp_read_exact(cfd, body[0..rem]) != rem { return false; }
-        }
+        var body: u8[>..] = [];
+        for _ in rem { body.push(0); }
+        if rem > 0 && pal_net::tcp_read_exact(cfd, body[0..rem]) != rem { return false; }
+
         if expected_password.len > 0 {
-            if !send_auth_cleartext_request(cfd) { return false; }
+            let user = extract_startup_user(body[0..rem]);
+            var salt: u8[4] = [
+                ((conn_id * 1103515245 + 12345) & 0xFF) as u8,
+                ((conn_id * 2246822519 + 77) & 0xFF) as u8,
+                ((conn_id * 3266489917 + 19) & 0xFF) as u8,
+                ((conn_id * 668265263 + 211) & 0xFF) as u8,
+            ];
+            if !send_auth_md5_request(cfd, salt[0..4]) { return false; }
             var ph: u8[5] = [0; 5];
             if pal_net::tcp_read_exact(cfd, ph[0..5]) != 5 || ph[0] != 'p' { return false; }
             let plen = codec::get_u32be(ph[0..5], 1) as i64 - 4;
@@ -177,7 +222,8 @@ fn handle_startup(cfd: i32, conn_id: u32, expected_password: const u8[:]) -> boo
             if plen > 0 && pal_net::tcp_read_exact(cfd, pb[0..plen]) != plen { return false; }
             var clean_len = plen;
             while clean_len > 0 && pb[clean_len - 1] == 0 { clean_len = clean_len - 1; }
-            if !catalog::str_eq(pb[0..clean_len], expected_password) {
+            let expected_md5 = compute_pg_md5(expected_password, user[0..user.len], salt[0..4]);
+            if !catalog::str_eq(pb[0..clean_len], expected_md5[0..expected_md5.len]) {
                 send_error(cfd, "28P01", "password authentication failed");
                 return false;
             }
@@ -321,129 +367,152 @@ fn bind_params(
     return out;
 }
 
-// Serves a single client session until disconnect ('X' or EOF).
-// Supports both Simple Query ('Q') and Extended Query ('P','B','D','E','S','C','H').
-fn serve_client(db: sql_exec::Database&, cfd: i32, conn_id: u32, expected_password: const u8[:]) {
-    if !handle_startup(cfd, conn_id, expected_password) {
-        pal_net::tcp_close(cfd);
-        return;
+// Handles a single protocol message on an already-authenticated client socket.
+// Returns true to keep the connection open, false to close it.
+fn handle_one_message(db: sql_exec::Database&, cfd: i32, prepared_sql: u8[>..]&, bound_sql: u8[>..]&) -> bool {
+    var msg_hdr: u8[5] = [0; 5];
+    let hn = pal_net::tcp_read_exact(cfd, msg_hdr[0..5]);
+    if hn != 5 { return false; }
+    let tag = msg_hdr[0];
+    let total_len = codec::get_u32be(msg_hdr[0..5], 1) as i64;
+    if total_len < 4 || total_len > 1048576 { return false; }
+    let body_len = total_len - 4;
+    var body: u8[>..] = [];
+    for _ in body_len { body.push(0); }
+    if body_len > 0 {
+        if pal_net::tcp_read_exact(cfd, body[0..body_len]) != body_len { return false; }
     }
+    if tag == 'X' {
+        return false; // Terminate
+    }
+    if tag == 'Q' {
+        var qlen = body_len;
+        while qlen > 0 && body[qlen - 1] == 0 { qlen = qlen - 1; }
+        let query = body[0..qlen];
+        var start: i64 = 0;
+        var in_quote = false;
+        var i: i64 = 0;
+        var any_stmt = false;
+        while i <= qlen {
+            let at_end = i == qlen;
+            if !at_end && body[i] == '\'' { in_quote = !in_quote; }
+            if at_end || (!in_quote && body[i] == ';') {
+                var lo = start;
+                var hi = i;
+                while lo < hi && (query[lo] == ' ' || query[lo] == '\t' || query[lo] == '\n' || query[lo] == '\r') { lo = lo + 1; }
+                while hi > lo && (query[hi - 1] == ' ' || query[hi - 1] == '\t' || query[hi - 1] == '\n' || query[hi - 1] == '\r') { hi = hi - 1; }
+                if hi > lo {
+                    any_stmt = true;
+                    let res = sql_exec::execute_sql(db, query[lo..hi]);
+                    if !send_result(cfd, res) { return false; }
+                }
+                start = i + 1;
+            }
+            i = i + 1;
+        }
+        if !any_stmt { send_empty_query(cfd); }
+        return send_ready(cfd, db.tm.active);
+    } else if tag == 'P' {
+        let name_end = find_cstr_end(body, 0);
+        let q_start = name_end + 1;
+        let q_end = find_cstr_end(body, q_start);
+        prepared_sql.clear();
+        for k in q_start..q_end { prepared_sql.push(body[k]); }
+        return send_parse_complete(cfd);
+    } else if tag == 'B' {
+        var pos = find_cstr_end(body, 0) + 1;
+        pos = find_cstr_end(body, pos) + 1;
+        if pos + 2 <= body_len {
+            let fmt_cnt = codec::get_u16be(body, pos);
+            pos = pos + 2 + (fmt_cnt as i64) * 2;
+        }
+        var pcount: i64 = 0;
+        var poff: i64[>..] = [];
+        var plen: i64[>..] = [];
+        if pos + 2 <= body_len {
+            pcount = codec::get_u16be(body, pos);
+            pos = pos + 2;
+            for _ in pcount {
+                if pos + 4 > body_len { break; }
+                let l = codec::get_u32be(body, pos) as! i32;
+                pos = pos + 4;
+                poff.push(pos);
+                if l < 0 { plen.push(-1); }
+                else { plen.push(l); pos = pos + l; }
+            }
+        }
+        bound_sql = bind_params(prepared_sql[0..prepared_sql.len], body[0..body_len], poff[0..poff.len], plen[0..plen.len], pcount);
+        return send_bind_complete(cfd);
+    } else if tag == 'D' {
+        if body_len >= 1 && body[0] == 'S' {
+            let np = count_placeholders(prepared_sql[0..prepared_sql.len]);
+            if !send_param_desc(cfd, np as u16) { return false; }
+            return send_no_data(cfd);
+        }
+        return send_no_data(cfd);
+    } else if tag == 'E' {
+        if bound_sql.len == 0 {
+            return send_empty_query(cfd);
+        }
+        let res = sql_exec::execute_sql(db, bound_sql[0..bound_sql.len]);
+        return send_result(cfd, res);
+    } else if tag == 'C' {
+        return send_close_complete(cfd);
+    } else if tag == 'S' {
+        return send_ready(cfd, db.tm.active);
+    } else if tag == 'H' {
+        return true;
+    }
+    send_error(cfd, "0A000", "unsupported PostgreSQL wire message");
+    return send_ready(cfd, db.tm.active);
+}
+
+// Single-threaded poll()-multiplexed server: keeps up to 32 concurrent client
+// sockets open simultaneously with zero data races on the database engine.
+fn serve_forever(db: sql_exec::Database&, listen_fd: i32, expected_password: const u8[:]) {
+    var client_fds: i32[>..] = [];
     var prepared_sql: u8[>..] = [];
     var bound_sql: u8[>..] = [];
-    var msg_hdr: u8[5] = [0; 5];
+    var conn_id: u32 = 1;
+
     while true {
-        let hn = pal_net::tcp_read_exact(cfd, msg_hdr[0..5]);
-        if hn != 5 { break; }
-        let tag = msg_hdr[0];
-        let total_len = codec::get_u32be(msg_hdr[0..5], 1) as i64;
-        if total_len < 4 || total_len > 1048576 { break; }
-        let body_len = total_len - 4;
-        var body: u8[>..] = [];
-        for _ in body_len { body.push(0); }
-        if body_len > 0 {
-            if pal_net::tcp_read_exact(cfd, body[0..body_len]) != body_len { break; }
-        }
-        if tag == 'X' {
-            break; // Terminate
-        }
-        if tag == 'Q' {
-            var qlen = body_len;
-            while qlen > 0 && body[qlen - 1] == 0 { qlen = qlen - 1; }
-            let query = body[0..qlen];
-            var start: i64 = 0;
-            var in_quote = false;
-            var i: i64 = 0;
-            var any_stmt = false;
-            while i <= qlen {
-                let at_end = i == qlen;
-                if !at_end && body[i] == '\'' { in_quote = !in_quote; }
-                if at_end || (!in_quote && body[i] == ';') {
-                    var lo = start;
-                    var hi = i;
-                    while lo < hi && (query[lo] == ' ' || query[lo] == '\t' || query[lo] == '\n' || query[lo] == '\r') { lo = lo + 1; }
-                    while hi > lo && (query[hi - 1] == ' ' || query[hi - 1] == '\t' || query[hi - 1] == '\n' || query[hi - 1] == '\r') { hi = hi - 1; }
-                    if hi > lo {
-                        any_stmt = true;
-                        let res = sql_exec::execute_sql(db, query[lo..hi]);
-                        if !send_result(cfd, res) {
-                            pal_net::tcp_close(cfd);
-                            return;
-                        }
-                    }
-                    start = i + 1;
-                }
-                i = i + 1;
-            }
-            if !any_stmt { send_empty_query(cfd); }
-            if !send_ready(cfd, db.tm.active) { break; }
-        } else if tag == 'P' {
-            // Parse: stmt_name\0 query\0 int16 num_param_types [int32 oids...]
-            let name_end = find_cstr_end(body, 0);
-            let q_start = name_end + 1;
-            let q_end = find_cstr_end(body, q_start);
-            prepared_sql.clear();
-            for k in q_start..q_end { prepared_sql.push(body[k]); }
-            if !send_parse_complete(cfd) { break; }
-        } else if tag == 'B' {
-            // Bind: portal\0 stmt\0 int16 fmt_count [fmt...] int16 param_count [len + bytes...]
-            var pos = find_cstr_end(body, 0) + 1; // skip portal
-            pos = find_cstr_end(body, pos) + 1;   // skip stmt name
-            if pos + 2 <= body_len {
-                let fmt_cnt = codec::get_u16be(body, pos) as i64;
-                pos = pos + 2 + fmt_cnt * 2;
-            }
-            var pcount: i64 = 0;
-            var poff: i64[>..] = [];
-            var plen: i64[>..] = [];
-            if pos + 2 <= body_len {
-                pcount = codec::get_u16be(body, pos);
-                pos = pos + 2;
-                for _ in pcount {
-                    if pos + 4 > body_len { break; }
-                    let l = codec::get_u32be(body, pos) as! i32;
-                    pos = pos + 4;
-                    poff.push(pos);
-                    if l < 0 {
-                        plen.push(-1);
-                    } else {
-                        plen.push(l);
-                        pos = pos + l;
-                    }
-                }
-            }
-            bound_sql = bind_params(prepared_sql[0..prepared_sql.len], body[0..body_len], poff[0..poff.len], plen[0..plen.len], pcount);
-            if !send_bind_complete(cfd) { break; }
-        } else if tag == 'D' {
-            // Describe: 'S' (statement) or 'P' (portal)
-            if body_len >= 1 && body[0] == 'S' {
-                let np = count_placeholders(prepared_sql[0..prepared_sql.len]);
-                if !send_param_desc(cfd, np as u16) { break; }
-                if !send_no_data(cfd) { break; }
-            } else {
-                if !send_no_data(cfd) { break; }
-            }
-        } else if tag == 'E' {
-            // Execute: portal\0 int32 max_rows
-            if bound_sql.len == 0 {
-                send_empty_query(cfd);
-            } else {
-                let res = sql_exec::execute_sql(db, bound_sql[0..bound_sql.len]);
-                if !send_result(cfd, res) {
+        // 1. Check for new incoming connections (non-blocking poll).
+        let lready = pal_net::fd_poll_read(listen_fd, if client_fds.len == 0 { 50 } else { 2 });
+        if lready > 0 {
+            let cfd = pal_net::tcp_accept(listen_fd);
+            if cfd >= 0 {
+                if handle_startup(cfd, conn_id, expected_password) {
+                    client_fds.push(cfd);
+                    conn_id = conn_id + 1;
+                } else {
                     pal_net::tcp_close(cfd);
-                    return;
                 }
             }
-        } else if tag == 'C' {
-            if !send_close_complete(cfd) { break; }
-        } else if tag == 'S' {
-            if !send_ready(cfd, db.tm.active) { break; }
-        } else if tag == 'H' {
-            // Flush: nothing buffered
-        } else {
-            send_error(cfd, "0A000", "unsupported PostgreSQL wire message");
-            send_ready(cfd, db.tm.active);
+        }
+        // 2. Service any readable client sockets without blocking idle ones.
+        var idx: i64 = 0;
+        while idx < client_fds.len {
+            let cfd = client_fds[idx];
+            let rdy = pal_net::fd_poll_read(cfd, 0);
+            if rdy > 0 {
+                let keep = handle_one_message(db, cfd, prepared_sql, bound_sql);
+                if !keep {
+                    buffer::flush_all(db.bp, db.dm);
+                    pal_net::tcp_close(cfd);
+                    // Remove by swapping with last element.
+                    let last = client_fds.len - 1;
+                    client_fds[idx] = client_fds[last];
+                    client_fds.pop();
+                    continue;
+                }
+            } else if rdy < 0 {
+                pal_net::tcp_close(cfd);
+                let last = client_fds.len - 1;
+                client_fds[idx] = client_fds[last];
+                client_fds.pop();
+                continue;
+            }
+            idx = idx + 1;
         }
     }
-    buffer::flush_all(db.bp, db.dm);
-    pal_net::tcp_close(cfd);
 }

@@ -84,7 +84,7 @@ fn parse_value(p: Parser&, toks: const sql_lexer::Token[:]) -> sql_ast::Value, b
     let t = cur(p, toks);
     if t.kind == sql_lexer::TOK_INT {
         advance(p, toks);
-        return sql_ast::Value { kind: sql_ast::VAL_INT, int_val: t.int_val, bool_val: false, text: [0; 128], text_len: 0 }, true;
+        return sql_ast::Value { kind: sql_ast::VAL_INT, int_val: t.int_val, bool_val: false, text: [0; 256], text_len: 0 }, true;
     }
     if t.kind == sql_lexer::TOK_STR {
         advance(p, toks);
@@ -95,11 +95,11 @@ fn parse_value(p: Parser&, toks: const sql_lexer::Token[:]) -> sql_ast::Value, b
     }
     if is_kw(p, toks, "TRUE") {
         advance(p, toks);
-        return sql_ast::Value { kind: sql_ast::VAL_BOOL, int_val: 1, bool_val: true, text: [0; 128], text_len: 0 }, true;
+        return sql_ast::Value { kind: sql_ast::VAL_BOOL, int_val: 1, bool_val: true, text: [0; 256], text_len: 0 }, true;
     }
     if is_kw(p, toks, "FALSE") {
         advance(p, toks);
-        return sql_ast::Value { kind: sql_ast::VAL_BOOL, int_val: 0, bool_val: false, text: [0; 128], text_len: 0 }, true;
+        return sql_ast::Value { kind: sql_ast::VAL_BOOL, int_val: 0, bool_val: false, text: [0; 256], text_len: 0 }, true;
     }
     if is_kw(p, toks, "NULL") {
         advance(p, toks);

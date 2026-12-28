@@ -28,6 +28,8 @@ struct WalManager {
     next_lsn: u64,
     write_offset: i64,
     records_written: u64,
+    truncated_bytes: i64,
+    uncommitted_txs: u64,
     is_open: bool,
 }
 
@@ -37,6 +39,8 @@ fn open(path: const u8[:]) -> WalManager, bool {
         next_lsn: 1,
         write_offset: 0,
         records_written: 0,
+        truncated_bytes: 0,
+        uncommitted_txs: 0,
         is_open: false,
     };
     let fd = pal_io::file_open(path, 1);
@@ -48,14 +52,19 @@ fn open(path: const u8[:]) -> WalManager, bool {
     }
     wm.fd = fd;
     wm.write_offset = sz;
-    // Scan existing WAL records to recover next_lsn and validate integrity.
+    // Scan existing WAL records to recover next_lsn, detect uncommitted TXs,
+    // and truncate any torn/corrupted trailing bytes from an abrupt crash.
     if sz > 0 {
         var pos: i64 = 0;
         var hdr: u8[32] = [0; 32];
+        var begun: u64[>..] = [];
+        var finished: u64[>..] = [];
         while pos + HEADER_SIZE + TRAILER_SIZE <= sz {
             let n = pal_io::file_pread(fd, hdr[0..HEADER_SIZE], pos);
             if n != HEADER_SIZE { break; }
             let rec_lsn = codec::get_u64le(hdr[0..HEADER_SIZE], 0);
+            let rec_tx = codec::get_u64le(hdr[0..HEADER_SIZE], 16);
+            let rec_type = hdr[24];
             let plen = codec::get_u32le(hdr[0..HEADER_SIZE], 28) as i64;
             let rec_end = pos + HEADER_SIZE + plen + TRAILER_SIZE;
             if plen < 0 || rec_end > sz { break; }
@@ -74,11 +83,29 @@ fn open(path: const u8[:]) -> WalManager, bool {
             let stored_crc = codec::get_u32le(tr[0..4], 0);
             let calc_crc = crc32c::compute(rec_buf[0..rec_buf.len]);
             if stored_crc != calc_crc { break; }
+            if rec_tx != 0 {
+                if rec_type == REC_BEGIN { begun.push(rec_tx); }
+                else if rec_type == REC_COMMIT || rec_type == REC_ABORT { finished.push(rec_tx); }
+            }
             if rec_lsn >= wm.next_lsn {
                 wm.next_lsn = rec_lsn + 1;
             }
             wm.records_written = wm.records_written + 1;
             pos = rec_end;
+        }
+        // Automatically trim torn/corrupted tail so subsequent appends stay valid.
+        if pos < sz {
+            wm.truncated_bytes = sz - pos;
+            pal_io::file_truncate(fd, pos);
+            pal_io::file_sync(fd);
+        }
+        // Count transactions that started without COMMIT/ABORT.
+        for b in begun.len {
+            var done = false;
+            for f in finished.len {
+                if finished[f] == begun[b] { done = true; break; }
+            }
+            if !done { wm.uncommitted_txs = wm.uncommitted_txs + 1; }
         }
         wm.write_offset = pos;
     }

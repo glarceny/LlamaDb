@@ -43,7 +43,7 @@ let AGG_AVG: u8 = 4;
 let AGG_MIN: u8 = 5;
 let AGG_MAX: u8 = 6;
 
-let MAX_TEXT: i64 = 128;
+let MAX_TEXT: i64 = 256;
 let MAX_PREDS: i64 = 8;
 let MAX_SETS: i64 = 16;
 
@@ -51,7 +51,7 @@ struct Value {
     kind: u8,
     int_val: i64,
     bool_val: bool,
-    text: u8[128],
+    text: u8[256],
     text_len: i64,
 }
 
@@ -137,11 +137,11 @@ struct Statement {
 }
 
 fn empty_value() -> Value {
-    return Value { kind: VAL_INT, int_val: 0, bool_val: false, text: [0; 128], text_len: 0 };
+    return Value { kind: VAL_INT, int_val: 0, bool_val: false, text: [0; 256], text_len: 0 };
 }
 
 fn null_value() -> Value {
-    return Value { kind: VAL_NULL, int_val: 0, bool_val: false, text: [0; 128], text_len: 0 };
+    return Value { kind: VAL_NULL, int_val: 0, bool_val: false, text: [0; 256], text_len: 0 };
 }
 
 fn empty_name() -> NameBuf {

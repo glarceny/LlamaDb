@@ -2,12 +2,13 @@
 
 Open-source, modular relational database management system (RDBMS) built from scratch using **Goose** ([`aardappel/goose`](https://github.com/aardappel/goose)).
 
-> Status: **98/98 verified tests passing** (19 storage + 26 B+Tree/WAL/SQL + 36 advanced SQL/integrity + 15 TCP PG Wire v3 + 2 official `/usr/bin/psql` auth/JOIN/GROUP BY/NULL).
+> Status: **106/106 verified tests passing** — termasuk **`kill -9` durability + WAL torn-tail recovery**, **MD5 auth via `/usr/bin/psql`**, dan **multi-client TCP konkuren (`poll()`)**.
 
 ## Arsitektur
 - **100% engine internal buatan sendiri di Goose** (flat inline structs, tanpa GC, tanpa heap allocator tradisional).
-- **Platform Abstraction (`pal/`):** Minimal POSIX C FFI hanya untuk OS I/O (`pal/io`) dan TCP sockets (`pal/net`).
-- **Kompatibel PostgreSQL Wire Protocol v3:** Mendukung Simple Query (`'Q'`), **Extended Query Protocol** (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync` dengan `$1`, `$2`), encoding `NULL` standar (`-1`), dan **autentikasi password opsional** (`--password <secret>`).
+- **Kapasitas Flat Modern:** 64-frame Clock Buffer Pool (512 KB slab), 64 tabel, 16 kolom/tabel, 256 byte teks/nilai, 64-way B+Tree persisten.
+- **Platform Abstraction (`pal/`):** Minimal POSIX C FFI hanya untuk OS I/O (`pal/io`: `open`/`pread`/`pwrite`/`fdatasync`/`ftruncate`), TCP sockets (`pal/net`: `poll()`, `TCP_NODELAY`), dan RFC 1321 MD5 challenge auth.
+- **Kompatibel PostgreSQL Wire Protocol v3:** Mendukung Simple Query (`'Q'`), **Extended Query Protocol** (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync` dengan `$1`, `$2`), encoding `NULL` standar (`-1`), **`AuthenticationMD5Password` (code `5`, tanpa kirim plaintext password)**, dan **multi-client `poll()` multiplexing**.
 
 ## Fitur Lengkap di `main` (`v0.0.1.0`)
 - **Storage & Durability:** 8 KB Slotted Page + CRC32C, Disk Manager `.ldb`, Clock Buffer Pool, Append-only WAL `.wal` dengan CRC32C & LSN recovery, physical **`VACUUM [table]`** compaction.

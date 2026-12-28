@@ -19,17 +19,17 @@ let TOK_GTE: u8 = 14;
 let TOK_ERROR: u8 = 15;
 let TOK_DOT: u8 = 16;
 
-let MAX_TOK_TEXT: i64 = 128;
+let MAX_TOK_TEXT: i64 = 256;
 
 struct Token {
     kind: u8,
-    text: u8[128],
+    text: u8[256],
     text_len: i64,
     int_val: i64,
 }
 
 fn make_tok(kind: u8, s: const u8[:], iv: i64) -> Token {
-    var t = Token { kind: kind, text: [0; 128], text_len: 0, int_val: iv };
+    var t = Token { kind: kind, text: [0; 256], text_len: 0, int_val: iv };
     t.text_len = catalog::copy_name(t.text[0..MAX_TOK_TEXT], s);
     return t;
 }
@@ -105,7 +105,7 @@ fn tokenize(input: const u8[:]) -> Token[>..], bool {
         // String literal '...' (supports '' escape)
         if c == '\'' {
             i = i + 1;
-            var t = Token { kind: TOK_STR, text: [0; 128], text_len: 0, int_val: 0 };
+            var t = Token { kind: TOK_STR, text: [0; 256], text_len: 0, int_val: 0 };
             var closed = false;
             while i < n {
                 if input[i] == '\'' {
@@ -138,7 +138,7 @@ fn tokenize(input: const u8[:]) -> Token[>..], bool {
         // Integer literal (including negative numbers)
         if is_digit(c) || (c == '-' && i + 1 < n && is_digit(input[i + 1])) {
             var neg = false;
-            var t = Token { kind: TOK_INT, text: [0; 128], text_len: 0, int_val: 0 };
+            var t = Token { kind: TOK_INT, text: [0; 256], text_len: 0, int_val: 0 };
             if c == '-' {
                 neg = true;
                 t.text[0] = c;
@@ -161,7 +161,7 @@ fn tokenize(input: const u8[:]) -> Token[>..], bool {
         }
         // Identifier or keyword
         if is_alpha(c) {
-            var t = Token { kind: TOK_IDENT, text: [0; 128], text_len: 0, int_val: 0 };
+            var t = Token { kind: TOK_IDENT, text: [0; 256], text_len: 0, int_val: 0 };
             while i < n && is_alnum(input[i]) {
                 if t.text_len < MAX_TOK_TEXT {
                     t.text[t.text_len] = input[i];

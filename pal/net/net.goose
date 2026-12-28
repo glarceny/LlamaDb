@@ -7,3 +7,5 @@ extern fn tcp_read(fd: i32, buf: u8[:]) -> i64 = "pal_tcp_read";
 extern fn tcp_read_exact(fd: i32, buf: u8[:]) -> i64 = "pal_tcp_read_exact";
 extern fn tcp_write_all(fd: i32, buf: const u8[:]) -> i64 = "pal_tcp_write_all";
 extern fn tcp_close(fd: i32) -> i32 = "pal_tcp_close";
+extern fn fd_poll_read(fd: i32, timeout_ms: i32) -> i32 = "pal_fd_poll_read";
+extern fn md5_hex(input: const u8[:], out: u8[:]) -> i32 = "pal_md5_hex";

@@ -70,18 +70,18 @@ fn main() {
     }
 
     let host = if bind_all != 0 { "0.0.0.0" } else { "127.0.0.1" };
-    let auth_mode = if password.len > 0 { "password" } else { "trust" };
-    print("LlamaDB v0.0.1.0 server listening on ", host, ":", port, " (PG Wire v3, auth=", auth_mode, ")");
+    let auth_mode = if password.len > 0 { "md5" } else { "trust" };
+    print("LlamaDB v0.0.1.0 server listening on ", host, ":", port, " (PG Wire v3, auth=", auth_mode, ", multi-client poll)");
     print("Database file: ", db_path);
+    if db.wm.truncated_bytes > 0 {
+        print("WAL recovery: trimmed ", db.wm.truncated_bytes, " torn/corrupt trailing byte(s)");
+    }
+    if db.wm.uncommitted_txs > 0 {
+        print("WAL recovery: detected ", db.wm.uncommitted_txs, " uncommitted transaction(s)");
+    }
     flush_stdout();
 
-    var conn_id: u32 = 1;
-    while true {
-        let cfd = pal_net::tcp_accept(lfd);
-        if cfd < 0 { break; }
-        pgwire::serve_client(db, cfd, conn_id, password[0..password.len]);
-        conn_id = conn_id + 1;
-    }
+    pgwire::serve_forever(db, lfd, password[0..password.len]);
 
     pal_net::tcp_close(lfd);
     sql_exec::close_db(db);

@@ -8,4 +8,5 @@ extern fn file_pread(fd: i32, buf: u8[:], offset: i64) -> i64 = "pal_file_pread"
 extern fn file_pwrite(fd: i32, buf: const u8[:], offset: i64) -> i64 = "pal_file_pwrite";
 extern fn file_sync(fd: i32) -> i32 = "pal_file_sync";
 extern fn file_size(fd: i32) -> i64 = "pal_file_size";
+extern fn file_truncate(fd: i32, new_size: i64) -> i32 = "pal_file_truncate";
 extern fn file_remove(path: const u8[:]) -> i32 = "pal_file_remove";

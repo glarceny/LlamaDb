@@ -79,7 +79,7 @@ fn open_db(path: const u8[:]) -> Database, bool {
 
     let dm, dok = disk::open(path);
     var bp = buffer::create();
-    var empty_wm = wal::WalManager { fd: -1, next_lsn: 1, write_offset: 0, records_written: 0, is_open: false };
+    var empty_wm = wal::WalManager { fd: -1, next_lsn: 1, write_offset: 0, records_written: 0, truncated_bytes: 0, uncommitted_txs: 0, is_open: false };
     if !dok {
         return Database { dm: dm, bp: bp, wm: empty_wm, tm: tx::create(), cat: catalog::create(), is_open: false }, false;
     }
@@ -155,12 +155,12 @@ fn decode_tuple(raw: const u8[:], tbl: catalog::TableDef&) -> Row, bool {
             if pos + 8 > raw.len { return row, false; }
             let iv = codec::get_u64le(raw, pos) as! i64;
             pos = pos + 8;
-            row.values[c] = sql_ast::Value { kind: sql_ast::VAL_INT, int_val: iv, bool_val: false, text: [0; 128], text_len: 0 };
+            row.values[c] = sql_ast::Value { kind: sql_ast::VAL_INT, int_val: iv, bool_val: false, text: [0; 256], text_len: 0 };
         } else if tag == sql_ast::VAL_BOOL {
             if pos + 1 > raw.len { return row, false; }
             let bv = raw[pos] != 0;
             pos = pos + 1;
-            row.values[c] = sql_ast::Value { kind: sql_ast::VAL_BOOL, int_val: if bv { 1 } else { 0 }, bool_val: bv, text: [0; 128], text_len: 0 };
+            row.values[c] = sql_ast::Value { kind: sql_ast::VAL_BOOL, int_val: if bv { 1 } else { 0 }, bool_val: bv, text: [0; 256], text_len: 0 };
         } else {
             if pos + 4 > raw.len { return row, false; }
             let slen = codec::get_u32le(raw, pos) as i64;
@@ -505,14 +505,14 @@ fn load_table_rows(db: Database&, ti: i64) -> Row[>..] {
 
 fn compute_agg_value(rows: const Row[:], agg_kind: u8, agg_idx: i64) -> sql_ast::Value {
     if agg_kind == sql_ast::AGG_COUNT_STAR {
-        return sql_ast::Value { kind: sql_ast::VAL_INT, int_val: rows.len, bool_val: false, text: [0; 128], text_len: 0 };
+        return sql_ast::Value { kind: sql_ast::VAL_INT, int_val: rows.len, bool_val: false, text: [0; 256], text_len: 0 };
     }
     if agg_kind == sql_ast::AGG_COUNT {
         var cnt: i64 = 0;
         for i in rows.len {
             if rows[i].values[agg_idx].kind != sql_ast::VAL_NULL { cnt = cnt + 1; }
         }
-        return sql_ast::Value { kind: sql_ast::VAL_INT, int_val: cnt, bool_val: false, text: [0; 128], text_len: 0 };
+        return sql_ast::Value { kind: sql_ast::VAL_INT, int_val: cnt, bool_val: false, text: [0; 256], text_len: 0 };
     }
     if agg_kind == sql_ast::AGG_SUM {
         var sum: i64 = 0;
@@ -522,7 +522,7 @@ fn compute_agg_value(rows: const Row[:], agg_kind: u8, agg_idx: i64) -> sql_ast:
             if v.kind != sql_ast::VAL_NULL { sum = sum + v.int_val; seen = true; }
         }
         if !seen { return sql_ast::null_value(); }
-        return sql_ast::Value { kind: sql_ast::VAL_INT, int_val: sum, bool_val: false, text: [0; 128], text_len: 0 };
+        return sql_ast::Value { kind: sql_ast::VAL_INT, int_val: sum, bool_val: false, text: [0; 256], text_len: 0 };
     }
     if agg_kind == sql_ast::AGG_AVG {
         var sum: i64 = 0;
@@ -532,7 +532,7 @@ fn compute_agg_value(rows: const Row[:], agg_kind: u8, agg_idx: i64) -> sql_ast:
             if v.kind != sql_ast::VAL_NULL { sum = sum + v.int_val; cnt = cnt + 1; }
         }
         if cnt == 0 { return sql_ast::null_value(); }
-        return sql_ast::Value { kind: sql_ast::VAL_INT, int_val: sum / cnt, bool_val: false, text: [0; 128], text_len: 0 };
+        return sql_ast::Value { kind: sql_ast::VAL_INT, int_val: sum / cnt, bool_val: false, text: [0; 256], text_len: 0 };
     }
     // MIN / MAX
     var has_best = false;
@@ -683,7 +683,7 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             return err_msg("table already exists");
         }
         if db.cat.table_count >= catalog::MAX_TABLES {
-            return err_msg("maximum table limit reached (32)");
+            return err_msg("maximum table limit reached (64)");
         }
         let idx_root, iok = btree::create_tree(db.bp, db.dm);
         if !iok { return err_msg("failed to allocate B+Tree root page"); }
@@ -765,6 +765,10 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         });
         tx::log_op(db.tm, db.wm, wal::REC_INSERT, tup[0..tup.len]);
         catalog::save(db.cat, db.bp, db.dm);
+        if !db.tm.active {
+            buffer::flush_all(db.bp, db.dm);
+            wal::sync(db.wm);
+        }
         return ok_msg("INSERT 0 1", 1);
     }
     if st.kind == sql_ast::STMT_SELECT {
@@ -1071,6 +1075,10 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
                 }
             }
         }
+        if !db.tm.active && deleted > 0 {
+            buffer::flush_all(db.bp, db.dm);
+            wal::sync(db.wm);
+        }
         var msg: u8[>..] = [];
         format(msg, "DELETE ", deleted);
         return ok_msg(msg, deleted);
@@ -1142,6 +1150,10 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             }
         }
         catalog::save(db.cat, db.bp, db.dm);
+        if !db.tm.active && updated > 0 {
+            buffer::flush_all(db.bp, db.dm);
+            wal::sync(db.wm);
+        }
         var msg: u8[>..] = [];
         format(msg, "UPDATE ", updated);
         return ok_msg(msg, updated);

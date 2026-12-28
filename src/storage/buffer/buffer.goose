@@ -2,7 +2,7 @@
 // Fixed flat frame storage: zero heap allocations, cache-friendly layout.
 namespace buffer;
 
-let MAX_FRAMES: i64 = 16;
+let MAX_FRAMES: i64 = 64;
 
 struct FrameMeta {
     page_id: u64,
@@ -13,16 +13,16 @@ struct FrameMeta {
 }
 
 struct BufferPool {
-    meta: FrameMeta[16],
-    // Flat contiguous byte slab: MAX_FRAMES * PAGE_SIZE (128 KB)
-    data: u8[131072],
+    meta: FrameMeta[64],
+    // Flat contiguous byte slab: MAX_FRAMES * PAGE_SIZE (512 KB)
+    data: u8[524288],
     clock_hand: i64,
 }
 
 fn create() -> BufferPool {
     var bp = BufferPool {
-        meta: [FrameMeta { page_id: 0, pin_count: 0, dirty: false, ref_bit: false, valid: false }; 16],
-        data: [0; 131072],
+        meta: [FrameMeta { page_id: 0, pin_count: 0, dirty: false, ref_bit: false, valid: false }; 64],
+        data: [0; 524288],
         clock_hand: 0,
     };
     return bp;

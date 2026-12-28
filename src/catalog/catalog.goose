@@ -9,7 +9,7 @@ let COL_BOOL: u8 = 3;
 
 let MAX_NAME: i64 = 64;
 let MAX_COLS: i64 = 16;
-let MAX_TABLES: i64 = 32;
+let MAX_TABLES: i64 = 64;
 
 // Column constraint flags (bitmask)
 let FLAG_NOT_NULL: u8 = 1;
@@ -36,7 +36,7 @@ struct TableDef {
 }
 
 struct Catalog {
-    tables: TableDef[32],
+    tables: TableDef[64],
     table_count: i64,
 }
 
@@ -60,7 +60,7 @@ fn empty_table() -> TableDef {
 
 fn create() -> Catalog {
     return Catalog {
-        tables: [empty_table(); 32],
+        tables: [empty_table(); 64],
         table_count: 0,
     };
 }

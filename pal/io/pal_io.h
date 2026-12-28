@@ -107,6 +107,12 @@ static int64_t pal_file_size(int32_t fd) {
     return (int64_t)st.st_size;
 }
 
+/* Truncates a file to `new_size` bytes (used to trim torn WAL tails). Returns 0 or -1. */
+static int32_t pal_file_truncate(int32_t fd, int64_t new_size) {
+    if (fd < 0 || new_size < 0) return -1;
+    return (int32_t)ftruncate(fd, (off_t)new_size);
+}
+
 /* Unlinks (deletes) a file path. Returns 0 on success, -1 on error. */
 static int32_t pal_file_remove(sl_u8 path) {
     char sbuf[512];
