@@ -18,19 +18,33 @@ An experimental, open-source relational database management system (RDBMS) built
 
 | Layer | What Works Today |
 |---|---|
-| **Storage Engine** | 8 KB slotted pages with mandatory CRC32C (Castagnoli) checksums, `.ldb` disk manager, 64-frame Clock buffer pool (512 KB flat slab). |
-| **Indexing** | Persistent page-backed 64-way B+Tree with multi-level leaf/internal splits, point lookups, and leaf-sibling range scans. |
-| **Durability & Recovery** | Append-only `.wal` with per-record CRC32C, auto-commit flush + `fdatasync` (tested against `kill -9`), startup torn-tail truncation (`ftruncate`), and `CHECKPOINT`. |
-| **Transactions** | `BEGIN`, `COMMIT`, atomic LIFO undo `ROLLBACK`, `SAVEPOINT` / `ROLLBACK TO` / `RELEASE`, orphan transaction auto-rollback on abrupt disconnect, two-phase atomic multi-row `UPDATE`. |
+| **Storage Engine** | 8 KB slotted pages with CRC32C (Castagnoli) checksums sealed on flush, `.ldb` disk manager (`0600`), 64-frame Clock buffer pool (512 KB flat slab) with O(1) direct-mapped lookup cache. |
+| **Indexing** | Persistent page-backed 300-way B+Tree with binary search, O(1) sequential append fast path, multi-level leaf/internal splits, point lookups, and leaf-sibling range scans. |
+| **Durability & Recovery** | Append-only `.wal` (`0600`) with 16 KB flat write buffer and per-record CRC32C, auto-commit flush + `fdatasync` (tested against `kill -9`), startup torn-tail truncation (`ftruncate`), and `CHECKPOINT`. |
+| **Transactions & MVCC** | `BEGIN`, `COMMIT`, atomic LIFO undo `ROLLBACK`, `SAVEPOINT` / `ROLLBACK TO` / `RELEASE`, orphan transaction auto-rollback on abrupt disconnect, two-phase atomic multi-row `UPDATE`, and **MVCC snapshot read visibility** (non-blocking concurrent readers with zero dirty reads; single-writer guard returns `25001`). |
 | **SQL & Constraints** | `CREATE TABLE [IF NOT EXISTS]` (`PRIMARY KEY`, `UNIQUE`, `NOT NULL`), `ALTER TABLE` (`ADD COLUMN`, `RENAME TO`), `DROP TABLE [IF EXISTS]`, `TRUNCATE TABLE`, `DESCRIBE`, `SHOW TABLES`, `SHOW STATS`, `VACUUM`, `EXPLAIN`. `INSERT` (explicit column list + `ON CONFLICT DO NOTHING`), `UPDATE` (multi-column), `DELETE`, `SELECT` (`DISTINCT`, `INNER`/`LEFT`/`RIGHT`/`FULL OUTER JOIN`, `WHERE` with `AND`/`OR`/`IN`/`NOT IN`/`BETWEEN`/`LIKE`/`IS [NOT] NULL`, `GROUP BY`/`HAVING`, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`, `ORDER BY`, `LIMIT`/`OFFSET`, `uuidv7()`, `VERSION()`). |
-| **Networking & Auth** | `poll()`-multiplexed TCP server (`llamad`, up to 32 simultaneous isolated sessions), Simple Query (`'Q'`) with comment-safe splitting, Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync` with `$1`/`$2`), SQL `NULL` wire encoding (`-1`), **`SCRAM-SHA-256` (SASL, RFC 5802/7677)** mutual auth with CSPRNG salt/nonce, constant-time verify, `LLAMADB_PASSWORD` env var, and 5s `SO_RCVTIMEO` timeout. |
+| **Networking, TLS & Auth** | `poll()`-multiplexed server (`llamad`, up to 32 isolated sessions) over **TCP, Unix Domain Socket (`--unix`, atomic `0600`)**, and **native OpenSSL TLS 1.2/1.3 (`--ssl-cert` / `--ssl-key`)**. Single-`send()` coalesced PG Wire v3 responses (`T`/`D`/`C`/`Z`), Simple Query (`'Q'`), Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync` with `$1`/`$2`), **`SCRAM-SHA-256` (RFC 5802/7677)** mutual auth, CSPRNG `BackendKeyData`, fail-closed `--bind-all`, strict Bind OOB (`08P01`) & statement-length (`54000`) guards, and 5s `SO_RCVTIMEO`. |
+
+---
+
+## Measured Benchmarks (Honest, Same Machine)
+500 rows (`id INT PRIMARY KEY, val TEXT, score INT`), 1 transaction, `-O2`:
+
+| Mode | INSERT (500 rows, 1 TX) | Point SELECT p50 | Point SELECT p99 | DB File Size |
+|---|---:|---:|---:|---:|
+| **LlamaDB (embedded Goose)** | 19,433/s (25.7 ms) | **0.033 ms** (33 µs) | **0.159 ms** | 80.0 KB |
+| **LlamaDB (`--unix` socket)** | 4,906/s | 0.121 ms | — | 80.0 KB |
+| **LlamaDB (TCP PG Wire v3)** | 4,945/s *(18.4× vs initial 269/s)* | 0.18 ms | 0.41 ms | 80.0 KB |
+| **SQLite (embedded ref)** | 28,061–31,957/s | 0.03–0.04 ms | 0.37–0.44 ms | 20–32 KB |
+
+Server RSS memory: **~8.8 MB**. Reproduce with `python3 bench/compare_sqlite.py` and `./build/bench_embedded`.
 
 ---
 
 ## Current Limitations (Honest Scope)
-- **No native TLS/SSL yet:** `SSLRequest` returns `'N'`. Use only on `localhost`, private networks, or behind an SSH tunnel / TLS reverse proxy.
+- **Single-writer concurrency:** Concurrent `SELECT` readers run non-blocking via MVCC snapshots, but concurrent writes remain serialized (returns PG error `25001` while another client holds an active transaction).
 - **No multi-user RBAC:** Single shared server password (`LLAMADB_PASSWORD`); no roles, `GRANT`/`REVOKE`, or Row-Level Security.
-- **Single-process event loop:** Safe against races across up to 32 concurrent connections, but does not execute parallel CPU queries across multiple cores.
+- **Single-process event loop:** Safe across up to 32 concurrent connections, without parallel multi-core query execution.
 - **Fixed flat limits:** Up to 64 tables, 16 columns/table, 256-byte text values, 64 buffer frames (512 KB).
 - **Missing SQL & types:** No `FLOAT`/`NUMERIC`/`TIMESTAMP`/`JSONB`, subqueries, CTEs (`WITH`), window functions, `FOREIGN KEY`, secondary indexes, or cost-based optimizer yet.
 - **Recovery scope:** Torn trailing WAL bytes are automatically trimmed and auto-commit writes survive `kill -9`, but full ARIES redo/undo replay for mid-transaction crashes is not implemented yet.
@@ -52,10 +66,23 @@ make build-cli build-server
 make test
 ```
 
-### Run the TCP Server (with SCRAM-SHA-256 Auth)
+### Run the Server (TLS 1.3 + SCRAM-SHA-256 Auth, or Local Unix Socket)
 ```bash
+# TCP with SCRAM-SHA-256
 LLAMADB_PASSWORD="change-me" ./build/llamad mydb.ldb 5432
 PGPASSWORD="change-me" psql -h 127.0.0.1 -p 5432 -U llamadb -d llamadb
+
+# TCP with native TLS 1.2/1.3 (auto-enabled when libssl-dev is installed)
+LLAMADB_PASSWORD="change-me" ./build/llamad mydb.ldb 5432 --bind-all --ssl-cert fullchain.pem --ssl-key privkey.pem
+PGPASSWORD="change-me" psql "host=127.0.0.1 port=5432 user=llamadb dbname=llamadb sslmode=require"
+
+# Local Unix Domain Socket (owner-only 0600, ~0.12 ms p50 SELECT)
+./build/llamad mydb.ldb --unix /tmp/llamad.sock
+```
+
+### Run Security, TLS & MVCC Verification
+```bash
+python3 tests/integration/test_security_tls_mvcc.py
 ```
 
 ### Run the Local CLI

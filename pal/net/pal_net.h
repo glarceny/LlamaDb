@@ -12,6 +12,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/random.h>
@@ -57,6 +58,8 @@ static int32_t pal_tls_init(sl_u8 cert_path, sl_u8 key_path) {
     }
     if (g_tls_ctx) SSL_CTX_free(g_tls_ctx);
     g_tls_ctx = ctx;
+    /* Prevent abruptly disconnected TLS peers from killing the server via SIGPIPE. */
+    signal(SIGPIPE, SIG_IGN);
     return 0;
 }
 

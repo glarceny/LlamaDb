@@ -2,6 +2,29 @@
 
 All notable changes to **LlamaDB** are documented in this file.
 
+## [Unreleased] (on top of v0.1.0.0)
+### Added
+- **Native OpenSSL TLS 1.2/1.3 (`--ssl-cert`, `--ssl-key`):** Auto-detected in `Makefile` when `/usr/include/openssl/ssl.h` is present; verified with `/usr/bin/psql sslmode=require` + `SCRAM-SHA-256` negotiating `TLSv1.3` (`TLS_AES_256_GCM_SHA384`).
+- **MVCC Snapshot Read Visibility:** Concurrent `SELECT` readers run non-blocking against committed state (`xmin`/`xmax` header checks) while a writer holds an active transaction; concurrent writes fail safely with PG error `25001`.
+- **Unix Domain Socket (`--unix <path>`):** Bypasses TCP/IP stack with atomic `umask(0177)` + `0600` owner-only permissions (`0.121 ms` p50 SELECT).
+- **Native embedded Goose benchmark:** `bench/bench_embedded.goose` (apples-to-apples vs SQLite).
+- **Security/TLS/MVCC integration suite:** `tests/integration/test_security_tls_mvcc.py`.
+
+### Security
+- Owner-only `0600` permissions on `.ldb`, `.wal`, and `.sock` files.
+- Fail-closed `--bind-all`: rejects starting on `0.0.0.0` without `LLAMADB_PASSWORD` unless `--insecure-trust` is passed explicitly.
+- Fixed Extended Query `Bind` out-of-bounds parameter length crash (`08P01`).
+- Rejected overlong `Parse`/`Bind` statements (`54000`) instead of silently truncating queries.
+- Replaced hardcoded `BackendKeyData` cancel secret with per-connection CSPRNG bytes (`getentropy`).
+- Strict RFC 5802 GS2 header check (`n,,`/`y,,`) in `SCRAM-SHA-256`.
+
+### Performance
+- Deferred CRC32C checksum sealing to `buffer::flush_frame()` (1× per disk write instead of 2× per INSERT) with `page::insert_tuple_raw()`.
+- Raised B+Tree fanout `MAX_KEYS` from `64` → `300` with binary search + O(1) sequential append fast path (DB file size for 500 rows: `176 KB` → `80 KB`).
+- Added 128-slot direct-mapped O(1) lookup cache inside `buffer::BufferPool`.
+- Coalesced PG Wire v3 `RowDescription` + `DataRow` + `CommandComplete` + `ReadyForQuery` into a single `send()` syscall.
+- Measured results (500 rows, 1 TX): embedded INSERT **19,433/s**, embedded Point SELECT **0.033 ms p50 / 0.159 ms p99**, TCP INSERT **4,945/s** (18.4× vs initial `269/s`).
+
 ## [0.1.0.0] — 2026-12-28
 ### Added
 - **PostgreSQL Wire Protocol v3 Server (`llamad`):**
