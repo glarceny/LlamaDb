@@ -129,6 +129,9 @@ fn encode_tuple(xmin: u64, row_id: i64, values: const sql_ast::Value[:], val_cou
         } else if v.kind == sql_ast::VAL_INT {
             codec::put_u64le(tmp8[0..8], 0, v.int_val as! u64);
             for k in 8 { out.push(tmp8[k]); }
+        } else if v.kind == sql_ast::VAL_FLOAT {
+            codec::put_u64le(tmp8[0..8], 0, pal_io::f64_to_u64(v.float_val));
+            for k in 8 { out.push(tmp8[k]); }
         } else if v.kind == sql_ast::VAL_BOOL {
             out.push(if v.bool_val { 1 } else { 0 });
         } else {
@@ -176,12 +179,17 @@ fn decode_tuple_snap(raw: const u8[:], tbl: catalog::TableDef&, snap_tx: u64) ->
             if pos + 8 > raw.len { return row, false; }
             let iv = codec::get_u64le(raw, pos) as! i64;
             pos = pos + 8;
-            row.values[c] = sql_ast::Value { kind: sql_ast::VAL_INT, int_val: iv, bool_val: false, text: [0; 256], text_len: 0 };
+            row.values[c] = sql_ast::int_value(iv);
+        } else if tag == sql_ast::VAL_FLOAT {
+            if pos + 8 > raw.len { return row, false; }
+            let fv = pal_io::u64_to_f64(codec::get_u64le(raw, pos));
+            pos = pos + 8;
+            row.values[c] = sql_ast::float_value(fv);
         } else if tag == sql_ast::VAL_BOOL {
             if pos + 1 > raw.len { return row, false; }
             let bv = raw[pos] != 0;
             pos = pos + 1;
-            row.values[c] = sql_ast::Value { kind: sql_ast::VAL_BOOL, int_val: if bv { 1 } else { 0 }, bool_val: bv, text: [0; 256], text_len: 0 };
+            row.values[c] = sql_ast::bool_value(bv);
         } else {
             if pos + 4 > raw.len { return row, false; }
             let slen = codec::get_u32le(raw, pos) as i64;
@@ -209,6 +217,13 @@ fn compare_values(a: const sql_ast::Value, b: const sql_ast::Value) -> i32 {
     if a.kind == sql_ast::VAL_INT && b.kind == sql_ast::VAL_INT {
         if a.int_val < b.int_val { return -1; }
         if a.int_val > b.int_val { return 1; }
+        return 0;
+    }
+    if (a.kind == sql_ast::VAL_FLOAT || a.kind == sql_ast::VAL_INT) && (b.kind == sql_ast::VAL_FLOAT || b.kind == sql_ast::VAL_INT) {
+        let af = if a.kind == sql_ast::VAL_FLOAT { a.float_val } else { a.int_val as f64 };
+        let bf = if b.kind == sql_ast::VAL_FLOAT { b.float_val } else { b.int_val as f64 };
+        if af < bf { return -1; }
+        if af > bf { return 1; }
         return 0;
     }
     if a.kind == sql_ast::VAL_BOOL && b.kind == sql_ast::VAL_BOOL {
@@ -563,34 +578,56 @@ fn load_table_rows(db: Database&, ti: i64) -> Row[>..] {
 
 fn compute_agg_value(rows: const Row[:], agg_kind: u8, agg_idx: i64) -> sql_ast::Value {
     if agg_kind == sql_ast::AGG_COUNT_STAR {
-        return sql_ast::Value { kind: sql_ast::VAL_INT, int_val: rows.len, bool_val: false, text: [0; 256], text_len: 0 };
+        return sql_ast::int_value(rows.len);
     }
     if agg_kind == sql_ast::AGG_COUNT {
         var cnt: i64 = 0;
         for i in rows.len {
             if rows[i].values[agg_idx].kind != sql_ast::VAL_NULL { cnt = cnt + 1; }
         }
-        return sql_ast::Value { kind: sql_ast::VAL_INT, int_val: cnt, bool_val: false, text: [0; 256], text_len: 0 };
+        return sql_ast::int_value(cnt);
     }
     if agg_kind == sql_ast::AGG_SUM {
+        var is_f = false;
         var sum: i64 = 0;
+        var fsum: f64 = 0.0;
         var seen = false;
         for i in rows.len {
             let v = rows[i].values[agg_idx];
-            if v.kind != sql_ast::VAL_NULL { sum = sum + v.int_val; seen = true; }
+            if v.kind == sql_ast::VAL_FLOAT {
+                is_f = true;
+                fsum = fsum + v.float_val;
+                seen = true;
+            } else if v.kind != sql_ast::VAL_NULL {
+                sum = sum + v.int_val;
+                fsum = fsum + v.int_val;
+                seen = true;
+            }
         }
         if !seen { return sql_ast::null_value(); }
-        return sql_ast::Value { kind: sql_ast::VAL_INT, int_val: sum, bool_val: false, text: [0; 256], text_len: 0 };
+        if is_f { return sql_ast::float_value(fsum); }
+        return sql_ast::int_value(sum);
     }
     if agg_kind == sql_ast::AGG_AVG {
+        var is_f = false;
         var sum: i64 = 0;
+        var fsum: f64 = 0.0;
         var cnt: i64 = 0;
         for i in rows.len {
             let v = rows[i].values[agg_idx];
-            if v.kind != sql_ast::VAL_NULL { sum = sum + v.int_val; cnt = cnt + 1; }
+            if v.kind == sql_ast::VAL_FLOAT {
+                is_f = true;
+                fsum = fsum + v.float_val;
+                cnt = cnt + 1;
+            } else if v.kind != sql_ast::VAL_NULL {
+                sum = sum + v.int_val;
+                fsum = fsum + v.int_val;
+                cnt = cnt + 1;
+            }
         }
         if cnt == 0 { return sql_ast::null_value(); }
-        return sql_ast::Value { kind: sql_ast::VAL_INT, int_val: sum / cnt, bool_val: false, text: [0; 256], text_len: 0 };
+        if is_f { return sql_ast::float_value(fsum / cnt); }
+        return sql_ast::int_value(sum / cnt);
     }
     // MIN / MAX
     var has_best = false;
@@ -984,8 +1021,16 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             for i in st.insert_col_count {
                 let ci = catalog::find_column(db.cat.tables[ti], st.insert_cols[i].data[0..st.insert_cols[i].len]);
                 if ci < 0 { return err_msg("unknown column in INSERT column list"); }
-                let v = st.values[i];
-                if v.kind != sql_ast::VAL_NULL && v.kind != db.cat.tables[ti].columns[ci].col_type {
+                var v = st.values[i];
+                let ct = db.cat.tables[ti].columns[ci].col_type;
+                if ct == catalog::COL_FLOAT && v.kind == sql_ast::VAL_INT {
+                    v = sql_ast::float_value(v.int_val);
+                }
+                let tmatch = (ct == catalog::COL_INT && v.kind == sql_ast::VAL_INT)
+                    || (ct == catalog::COL_TEXT && v.kind == sql_ast::VAL_TEXT)
+                    || (ct == catalog::COL_BOOL && v.kind == sql_ast::VAL_BOOL)
+                    || (ct == catalog::COL_FLOAT && v.kind == sql_ast::VAL_FLOAT);
+                if v.kind != sql_ast::VAL_NULL && !tmatch {
                     return err_msg("type mismatch in INSERT VALUES");
                 }
                 row_vals[ci] = v;
@@ -995,8 +1040,16 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
                 return err_msg("column count does not match value count");
             }
             for c in cc {
-                let v = st.values[c];
-                if v.kind != sql_ast::VAL_NULL && v.kind != db.cat.tables[ti].columns[c].col_type {
+                var v = st.values[c];
+                let ct = db.cat.tables[ti].columns[c].col_type;
+                if ct == catalog::COL_FLOAT && v.kind == sql_ast::VAL_INT {
+                    v = sql_ast::float_value(v.int_val);
+                }
+                let tmatch = (ct == catalog::COL_INT && v.kind == sql_ast::VAL_INT)
+                    || (ct == catalog::COL_TEXT && v.kind == sql_ast::VAL_TEXT)
+                    || (ct == catalog::COL_BOOL && v.kind == sql_ast::VAL_BOOL)
+                    || (ct == catalog::COL_FLOAT && v.kind == sql_ast::VAL_FLOAT);
+                if v.kind != sql_ast::VAL_NULL && !tmatch {
                     return err_msg("type mismatch in INSERT VALUES");
                 }
                 row_vals[c] = v;
@@ -1143,8 +1196,9 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             agg_idx = resolve_col(sch, st.agg_col[0..st.agg_col_len]);
             if agg_idx < 0 { return err_msg("unknown column in aggregate function"); }
             if (st.agg_kind == sql_ast::AGG_SUM || st.agg_kind == sql_ast::AGG_AVG)
-                && sch.col_types[agg_idx] != catalog::COL_INT {
-                return err_msg("SUM/AVG require an INT column");
+                && sch.col_types[agg_idx] != catalog::COL_INT
+                && sch.col_types[agg_idx] != catalog::COL_FLOAT {
+                return err_msg("SUM/AVG require an INT or FLOAT column");
             }
         }
         var group_idx: i64 = -1;
@@ -2088,6 +2142,9 @@ fn try_fast_agg(db: Database&, sql: const u8[:]) -> QueryResult, bool {
                                     found_col = true;
                                 }
                                 tp = tp + 8;
+                            } else if tag == sql_ast::VAL_FLOAT {
+                                if tp + 8 > raw.len { break; }
+                                tp = tp + 8;
                             } else if tag == sql_ast::VAL_BOOL {
                                 if tp + 1 > raw.len { break; }
                                 tp = tp + 1;
@@ -2122,17 +2179,17 @@ fn try_fast_agg(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     var out_row = empty_row(0);
     out_row.val_count = 1;
     if agg_kind == sql_ast::AGG_COUNT_STAR {
-        out_row.values[0] = sql_ast::Value { kind: sql_ast::VAL_INT, int_val: cnt, bool_val: false, text: [0; 256], text_len: 0 };
+        out_row.values[0] = sql_ast::int_value(cnt);
     } else if !has_val {
         out_row.values[0] = sql_ast::null_value();
     } else if agg_kind == sql_ast::AGG_SUM {
-        out_row.values[0] = sql_ast::Value { kind: sql_ast::VAL_INT, int_val: sum, bool_val: false, text: [0; 256], text_len: 0 };
+        out_row.values[0] = sql_ast::int_value(sum);
     } else if agg_kind == sql_ast::AGG_AVG {
-        out_row.values[0] = sql_ast::Value { kind: sql_ast::VAL_INT, int_val: sum / cnt, bool_val: false, text: [0; 256], text_len: 0 };
+        out_row.values[0] = sql_ast::int_value(sum / cnt);
     } else if agg_kind == sql_ast::AGG_MIN {
-        out_row.values[0] = sql_ast::Value { kind: sql_ast::VAL_INT, int_val: mn, bool_val: false, text: [0; 256], text_len: 0 };
+        out_row.values[0] = sql_ast::int_value(mn);
     } else {
-        out_row.values[0] = sql_ast::Value { kind: sql_ast::VAL_INT, int_val: mx, bool_val: false, text: [0; 256], text_len: 0 };
+        out_row.values[0] = sql_ast::int_value(mx);
     }
     res.rows.push(out_row);
     return res, true;
@@ -2487,6 +2544,8 @@ fn try_pg_compat(db: Database&, sql: const u8[:]) -> QueryResult, bool {
                         ins.append("NULL");
                     } else if v.kind == sql_ast::VAL_INT {
                         format(ins, v.int_val);
+                    } else if v.kind == sql_ast::VAL_FLOAT {
+                        format(ins, v.float_val);
                     } else if v.kind == sql_ast::VAL_BOOL {
                         ins.append(if v.bool_val { "TRUE" } else { "FALSE" });
                     } else {
@@ -2528,6 +2587,26 @@ fn try_pg_compat(db: Database&, sql: const u8[:]) -> QueryResult, bool {
         }
         if fp_eat_kw(sql, pos, "STANDARD_CONFORMING_STRINGS") {
             return single_text_res("standard_conforming_strings", "on"), true;
+        }
+        if fp_eat_kw(sql, pos, "ALL") {
+            var res = ok_msg("SHOW ALL", 0);
+            res.col_count = 2;
+            res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "name");
+            res.col_names[1].len = catalog::copy_name(res.col_names[1].data[0..64], "setting");
+            res.col_types[0] = catalog::COL_TEXT;
+            res.col_types[1] = catalog::COL_TEXT;
+            push_stat_row(res, 0, "server_version", "16.0 (LlamaDB 0.1.1.0)");
+            push_stat_row(res, 1, "server_encoding", "UTF8");
+            push_stat_row(res, 2, "client_encoding", "UTF8");
+            push_stat_row(res, 3, "transaction_isolation", "read committed");
+            push_stat_row(res, 4, "data_checksums", "on (CRC32C Castagnoli)");
+            push_stat_row(res, 5, "block_size", "8192");
+            push_stat_row(res, 6, "shared_buffers", "512kB (64 frames)");
+            push_stat_row(res, 7, "wal_buffers", "16kB");
+            push_stat_row(res, 8, "max_connections", "32");
+            push_stat_row(res, 9, "btree_fanout", "300");
+            res.affected = res.rows.len;
+            return res, true;
         }
         if fp_eat_kw(sql, pos, "INDEXES") {
             var res = ok_msg("SHOW INDEXES", 0);
@@ -2634,15 +2713,15 @@ fn try_pg_compat(db: Database&, sql: const u8[:]) -> QueryResult, bool {
             var r = empty_row(0);
             r.values[0] = sql_ast::empty_value(); r.values[0].kind = sql_ast::VAL_TEXT;
             r.values[0].text_len = catalog::copy_name(r.values[0].text[0..sql_ast::MAX_TEXT], "llamadb");
-            r.values[1] = sql_ast::Value { kind: sql_ast::VAL_BOOL, int_val: 1, bool_val: true, text: [0; 256], text_len: 0 };
-            r.values[2] = sql_ast::Value { kind: sql_ast::VAL_BOOL, int_val: 1, bool_val: true, text: [0; 256], text_len: 0 };
-            r.values[3] = sql_ast::Value { kind: sql_ast::VAL_BOOL, int_val: 0, bool_val: false, text: [0; 256], text_len: 0 };
-            r.values[4] = sql_ast::Value { kind: sql_ast::VAL_BOOL, int_val: 0, bool_val: false, text: [0; 256], text_len: 0 };
-            r.values[5] = sql_ast::Value { kind: sql_ast::VAL_BOOL, int_val: 1, bool_val: true, text: [0; 256], text_len: 0 };
-            r.values[6] = sql_ast::Value { kind: sql_ast::VAL_INT, int_val: 32, bool_val: false, text: [0; 256], text_len: 0 };
+            r.values[1] = sql_ast::bool_value(true);
+            r.values[2] = sql_ast::bool_value(true);
+            r.values[3] = sql_ast::bool_value(false);
+            r.values[4] = sql_ast::bool_value(false);
+            r.values[5] = sql_ast::bool_value(true);
+            r.values[6] = sql_ast::int_value(32);
             r.values[7] = sql_ast::null_value();
-            r.values[8] = sql_ast::Value { kind: sql_ast::VAL_BOOL, int_val: 0, bool_val: false, text: [0; 256], text_len: 0 };
-            r.values[9] = sql_ast::Value { kind: sql_ast::VAL_BOOL, int_val: 0, bool_val: false, text: [0; 256], text_len: 0 };
+            r.values[8] = sql_ast::bool_value(false);
+            r.values[9] = sql_ast::bool_value(false);
             r.val_count = 10;
             res.rows.push(r);
             res.affected = 1;

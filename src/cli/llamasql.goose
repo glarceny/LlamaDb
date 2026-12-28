@@ -49,6 +49,8 @@ fn print_result(res: const sql_exec::QueryResult&) {
                 line.append("NULL");
             } else if v.kind == sql_ast::VAL_INT {
                 format(line, v.int_val);
+            } else if v.kind == sql_ast::VAL_FLOAT {
+                format(line, v.float_val);
             } else if v.kind == sql_ast::VAL_BOOL {
                 line.append(if v.bool_val { "true" } else { "false" });
             } else {

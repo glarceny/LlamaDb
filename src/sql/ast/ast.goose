@@ -35,6 +35,7 @@ let VAL_INT: u8 = 1;
 let VAL_TEXT: u8 = 2;
 let VAL_BOOL: u8 = 3;
 let VAL_NULL: u8 = 4;
+let VAL_FLOAT: u8 = 5;
 
 let OP_EQ: u8 = 1;
 let OP_NEQ: u8 = 2;
@@ -67,6 +68,7 @@ let MAX_SETS: i64 = 16;
 struct Value {
     kind: u8,
     int_val: i64,
+    float_val: f64,
     bool_val: bool,
     text: u8[256],
     text_len: i64,
@@ -174,11 +176,23 @@ struct Statement {
 }
 
 fn empty_value() -> Value {
-    return Value { kind: VAL_INT, int_val: 0, bool_val: false, text: [0; 256], text_len: 0 };
+    return Value { kind: VAL_INT, int_val: 0, float_val: 0.0, bool_val: false, text: [0; 256], text_len: 0 };
 }
 
 fn null_value() -> Value {
-    return Value { kind: VAL_NULL, int_val: 0, bool_val: false, text: [0; 256], text_len: 0 };
+    return Value { kind: VAL_NULL, int_val: 0, float_val: 0.0, bool_val: false, text: [0; 256], text_len: 0 };
+}
+
+fn int_value(iv: i64) -> Value {
+    return Value { kind: VAL_INT, int_val: iv, float_val: 0.0, bool_val: false, text: [0; 256], text_len: 0 };
+}
+
+fn float_value(fv: f64) -> Value {
+    return Value { kind: VAL_FLOAT, int_val: 0, float_val: fv, bool_val: false, text: [0; 256], text_len: 0 };
+}
+
+fn bool_value(bv: bool) -> Value {
+    return Value { kind: VAL_BOOL, int_val: if bv { 1 } else { 0 }, float_val: 0.0, bool_val: bv, text: [0; 256], text_len: 0 };
 }
 
 fn empty_name() -> NameBuf {

@@ -124,7 +124,18 @@ def main():
             proc.terminate()
             proc.wait(timeout=5)
 
-        # 7. Full server restart & durability check
+            # 6b. Native FLOAT64 + SHOW ALL; + DUMP round-trip
+            assert run_psql("CREATE TABLE metrics (id INT PRIMARY KEY, label TEXT, val FLOAT);").returncode == 0
+            assert run_psql("INSERT INTO metrics VALUES (1, 'a', 12.5);").returncode == 0
+            assert run_psql("INSERT INTO metrics VALUES (2, 'b', 7.25);").returncode == 0
+            assert run_psql("INSERT INTO metrics VALUES (3, 'c', 10);").returncode == 0  # INT -> FLOAT
+            ms = float(run_psql("SELECT SUM(val) FROM metrics;").stdout.strip())
+            assert abs(ms - 29.75) < 1e-6, ms
+            assert "btree_fanout|300" in run_psql("SHOW ALL;").stdout
+            assert "12.5" in run_psql("DUMP metrics;").stdout
+            ok("native FLOAT64 (INT->FLOAT, SUM=29.75), SHOW ALL;, and DUMP float verified")
+
+            # 7. Full server restart & durability check
         proc2 = subprocess.Popen(
             [LLAMAD, db, "5588", "--ssl-cert", cert, "--ssl-key", key],
             env=senv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True

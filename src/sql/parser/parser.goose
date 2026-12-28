@@ -84,7 +84,11 @@ fn parse_value(p: Parser&, toks: const sql_lexer::Token[:]) -> sql_ast::Value, b
     let t = cur(p, toks);
     if t.kind == sql_lexer::TOK_INT {
         advance(p, toks);
-        return sql_ast::Value { kind: sql_ast::VAL_INT, int_val: t.int_val, bool_val: false, text: [0; 256], text_len: 0 }, true;
+        return sql_ast::int_value(t.int_val), true;
+    }
+    if t.kind == sql_lexer::TOK_FLOAT {
+        advance(p, toks);
+        return sql_ast::float_value(t.float_val), true;
     }
     if t.kind == sql_lexer::TOK_STR {
         advance(p, toks);
@@ -95,11 +99,11 @@ fn parse_value(p: Parser&, toks: const sql_lexer::Token[:]) -> sql_ast::Value, b
     }
     if is_kw(p, toks, "TRUE") {
         advance(p, toks);
-        return sql_ast::Value { kind: sql_ast::VAL_BOOL, int_val: 1, bool_val: true, text: [0; 256], text_len: 0 }, true;
+        return sql_ast::bool_value(true), true;
     }
     if is_kw(p, toks, "FALSE") {
         advance(p, toks);
-        return sql_ast::Value { kind: sql_ast::VAL_BOOL, int_val: 0, bool_val: false, text: [0; 256], text_len: 0 }, true;
+        return sql_ast::bool_value(false), true;
     }
     if is_kw(p, toks, "NULL") {
         advance(p, toks);
@@ -259,12 +263,14 @@ fn parse_create_table(p: Parser&, toks: const sql_lexer::Token[:]) -> sql_ast::S
 
         if eat_kw(p, toks, "INT") || eat_kw(p, toks, "INTEGER") || eat_kw(p, toks, "BIGINT") || eat_kw(p, toks, "INT4") || eat_kw(p, toks, "INT8") || eat_kw(p, toks, "SMALLINT") {
             spec.col_type = catalog::COL_INT;
+        } else if eat_kw(p, toks, "FLOAT") || eat_kw(p, toks, "FLOAT8") || eat_kw(p, toks, "DOUBLE") || eat_kw(p, toks, "REAL") || eat_kw(p, toks, "NUMERIC") || eat_kw(p, toks, "DECIMAL") {
+            spec.col_type = catalog::COL_FLOAT;
         } else if eat_kw(p, toks, "TEXT") || eat_kw(p, toks, "VARCHAR") || eat_kw(p, toks, "CHAR") || eat_kw(p, toks, "STRING") || eat_kw(p, toks, "UUID") || eat_kw(p, toks, "TIMESTAMP") || eat_kw(p, toks, "TIMESTAMPTZ") || eat_kw(p, toks, "JSON") || eat_kw(p, toks, "JSONB") {
             spec.col_type = catalog::COL_TEXT;
         } else if eat_kw(p, toks, "BOOL") || eat_kw(p, toks, "BOOLEAN") {
             spec.col_type = catalog::COL_BOOL;
         } else {
-            fail(p, "expected column type (INT, TEXT, BOOL, UUID, TIMESTAMP, or JSON)");
+            fail(p, "expected column type (INT, FLOAT, TEXT, BOOL, UUID, TIMESTAMP, or JSON)");
             return st, false;
         }
 
@@ -745,9 +751,10 @@ fn parse(sql: const u8[:]) -> sql_ast::Statement, u8[>..], bool {
             spec.name_len = catalog::copy_name(spec.name[0..64], ct.text[0..ct.text_len]);
             advance(p, toks);
             if eat_kw(p, toks, "INT") || eat_kw(p, toks, "INTEGER") || eat_kw(p, toks, "BIGINT") || eat_kw(p, toks, "INT4") || eat_kw(p, toks, "INT8") || eat_kw(p, toks, "SMALLINT") { spec.col_type = catalog::COL_INT; }
+            else if eat_kw(p, toks, "FLOAT") || eat_kw(p, toks, "FLOAT8") || eat_kw(p, toks, "DOUBLE") || eat_kw(p, toks, "REAL") || eat_kw(p, toks, "NUMERIC") || eat_kw(p, toks, "DECIMAL") { spec.col_type = catalog::COL_FLOAT; }
             else if eat_kw(p, toks, "TEXT") || eat_kw(p, toks, "VARCHAR") || eat_kw(p, toks, "CHAR") || eat_kw(p, toks, "STRING") || eat_kw(p, toks, "UUID") || eat_kw(p, toks, "TIMESTAMP") || eat_kw(p, toks, "TIMESTAMPTZ") || eat_kw(p, toks, "JSON") || eat_kw(p, toks, "JSONB") { spec.col_type = catalog::COL_TEXT; }
             else if eat_kw(p, toks, "BOOL") || eat_kw(p, toks, "BOOLEAN") { spec.col_type = catalog::COL_BOOL; }
-            else { fail(p, "expected column type (INT, TEXT, BOOL, UUID, TIMESTAMP, or JSON)"); return st, err_vec(p), false; }
+            else { fail(p, "expected column type (INT, FLOAT, TEXT, BOOL, UUID, TIMESTAMP, or JSON)"); return st, err_vec(p), false; }
             while true {
                 if eat_kw(p, toks, "UNIQUE") { spec.flags = spec.flags | catalog::FLAG_UNIQUE; }
                 else if eat_kw(p, toks, "NOT") {

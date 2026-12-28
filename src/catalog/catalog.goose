@@ -6,6 +6,7 @@ namespace catalog;
 let COL_INT: u8 = 1;
 let COL_TEXT: u8 = 2;
 let COL_BOOL: u8 = 3;
+let COL_FLOAT: u8 = 4;
 
 let MAX_NAME: i64 = 64;
 let MAX_COLS: i64 = 16;
@@ -119,6 +120,7 @@ fn type_name(t: u8) -> const u8[:] {
     if t == COL_INT { return "INT"; }
     if t == COL_TEXT { return "TEXT"; }
     if t == COL_BOOL { return "BOOL"; }
+    if t == COL_FLOAT { return "FLOAT"; }
     return "UNKNOWN";
 }
 

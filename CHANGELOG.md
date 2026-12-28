@@ -4,6 +4,10 @@ All notable changes to **LlamaDB** are documented in this file.
 
 ## [Unreleased] (on top of v0.1.1.0)
 ### Added
+- **Native IEEE-754 `FLOAT64` data type end-to-end (`FLOAT`, `FLOAT8`, `DOUBLE`, `REAL`, `NUMERIC`, `DECIMAL`):**
+  - 8-byte binary IEEE-754 LE encoding on disk (`pal_f64_to_u64`/`pal_u64_to_f64` bitcast helpers in `pal/io`).
+  - Lexer `TOK_FLOAT` literals (incl. negative decimals), AST `VAL_FLOAT`, `INT`→`FLOAT` coercion on `INSERT`, cross-type `INT`/`FLOAT` comparison, `SUM`/`AVG`/`MIN`/`MAX` float aggregates, `DUMP;` export, CLI display, Extended Query `Bind` support, and PostgreSQL Wire v3 `OID_FLOAT8` (`701`).
+- **`SHOW ALL;`:** Lists runtime server configuration parameters (`server_version`, `block_size`, `shared_buffers`, `wal_buffers`, `max_connections`, `btree_fanout`, `data_checksums`).
 - **`ANALYZE;` / `ANALYZE <table>;`:** Reports live storage statistics (`table_name`, `live_rows`, `dead_rows`, `index_root_page`) straight from the B+Tree leaf chain and heap pages.
 - **`SECURITY.md`:** Added operator-grade security policy documenting controls, known limitations, hardening checklist, and responsible disclosure.
 - **Official `psql \dt`, `\l`, `\du` support:** Handles `pg_catalog.pg_class` + `pg_catalog.pg_namespace`, `pg_catalog.pg_database`, and `pg_catalog.pg_roles` directly from the live catalog.

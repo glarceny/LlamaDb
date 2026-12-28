@@ -124,4 +124,17 @@ static int32_t pal_file_remove(sl_u8 path) {
     return (int32_t)rc;
 }
 
+/* Exact IEEE-754 64-bit float <-> u64 bitcast helpers (zero precision loss, zero UB). */
+static uint64_t pal_f64_to_u64(double x) {
+    uint64_t u = 0;
+    memcpy(&u, &x, sizeof(u));
+    return u;
+}
+
+static double pal_u64_to_f64(uint64_t u) {
+    double x = 0.0;
+    memcpy(&x, &u, sizeof(x));
+    return x;
+}
+
 #endif /* LLAMADB_PAL_IO_H */

@@ -12,6 +12,7 @@ let PROTO_V3_CODE: u32 = 196608;
 let OID_BOOL: u32 = 16;
 let OID_INT8: u32 = 20;
 let OID_TEXT: u32 = 25;
+let OID_FLOAT8: u32 = 701;
 
 fn push_u16be(buf: u8[>..]&, val: u16) {
     var b: u8[2] = [0; 2];
@@ -92,6 +93,7 @@ fn send_error(cfd: i32, code: const u8[:], msg: const u8[:]) -> bool {
 
 fn oid_for_col_type(ct: u8) -> u32, i32 {
     if ct == catalog::COL_INT { return OID_INT8, 8; }
+    if ct == catalog::COL_FLOAT { return OID_FLOAT8, 8; }
     if ct == catalog::COL_BOOL { return OID_BOOL, 1; }
     return OID_TEXT, -1;
 }
@@ -136,6 +138,8 @@ fn append_result(out: u8[>..]&, res: const sql_exec::QueryResult&) {
                 txt.clear();
                 if v.kind == sql_ast::VAL_INT {
                     format(txt, v.int_val);
+                } else if v.kind == sql_ast::VAL_FLOAT {
+                    format(txt, v.float_val);
                 } else if v.kind == sql_ast::VAL_BOOL {
                     txt.append(if v.bool_val { "t" } else { "f" });
                 } else {
@@ -505,19 +509,29 @@ fn count_placeholders(sql: const u8[:]) -> i64 {
 fn is_raw_literal(s: const u8[:]) -> bool {
     if s.len == 0 { return false; }
     if catalog::str_eq_ci(s, "TRUE") || catalog::str_eq_ci(s, "FALSE") { return true; }
-    // Keep leading-zero strings (e.g. '00123', phone numbers) quoted as TEXT.
-    if s.len > 1 && s[0] == '0' { return false; }
-    if s.len > 2 && s[0] == '-' && s[1] == '0' { return false; }
+    // Keep leading-zero strings (e.g. '00123', phone numbers) quoted as TEXT,
+    // while allowing decimals like '0.5' or '-0.25' as raw FLOAT literals.
+    if s.len > 1 && s[0] == '0' && s[1] != '.' { return false; }
+    if s.len > 2 && s[0] == '-' && s[1] == '0' && s[2] != '.' { return false; }
     var i: i64 = 0;
     if s[0] == '-' {
         if s.len == 1 { return false; }
         i = 1;
     }
+    var seen_dot = false;
+    var digits: i64 = 0;
     while i < s.len {
-        if s[i] < '0' || s[i] > '9' { return false; }
+        if s[i] == '.' {
+            if seen_dot || digits == 0 || i + 1 >= s.len { return false; }
+            seen_dot = true;
+        } else if s[i] >= '0' && s[i] <= '9' {
+            digits = digits + 1;
+        } else {
+            return false;
+        }
         i = i + 1;
     }
-    return true;
+    return digits > 0;
 }
 
 // Substitutes $1, $2, ... safely into a SQL string using text-format Bind params.

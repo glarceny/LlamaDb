@@ -18,6 +18,7 @@ let TOK_GT: u8 = 13;
 let TOK_GTE: u8 = 14;
 let TOK_ERROR: u8 = 15;
 let TOK_DOT: u8 = 16;
+let TOK_FLOAT: u8 = 17;
 
 let MAX_TOK_TEXT: i64 = 256;
 
@@ -26,10 +27,11 @@ struct Token {
     text: u8[256],
     text_len: i64,
     int_val: i64,
+    float_val: f64,
 }
 
 fn make_tok(kind: u8, s: const u8[:], iv: i64) -> Token {
-    var t = Token { kind: kind, text: [0; 256], text_len: 0, int_val: iv };
+    var t = Token { kind: kind, text: [0; 256], text_len: 0, int_val: iv, float_val: 0.0 };
     t.text_len = catalog::copy_name(t.text[0..MAX_TOK_TEXT], s);
     return t;
 }
@@ -105,7 +107,7 @@ fn tokenize(input: const u8[:]) -> Token[>..], bool {
         // String literal '...' (supports '' escape)
         if c == '\'' {
             i = i + 1;
-            var t = Token { kind: TOK_STR, text: [0; 256], text_len: 0, int_val: 0 };
+            var t = Token { kind: TOK_STR, text: [0; 256], text_len: 0, int_val: 0, float_val: 0.0 };
             var closed = false;
             while i < n {
                 if input[i] == '\'' {
@@ -139,10 +141,10 @@ fn tokenize(input: const u8[:]) -> Token[>..], bool {
             toks.push(t);
             continue;
         }
-        // Integer literal (including negative numbers)
+        // Integer or floating-point literal (including negative numbers)
         if is_digit(c) || (c == '-' && i + 1 < n && is_digit(input[i + 1])) {
             var neg = false;
-            var t = Token { kind: TOK_INT, text: [0; 256], text_len: 0, int_val: 0 };
+            var t = Token { kind: TOK_INT, text: [0; 256], text_len: 0, int_val: 0, float_val: 0.0 };
             if c == '-' {
                 neg = true;
                 t.text[0] = c;
@@ -150,22 +152,47 @@ fn tokenize(input: const u8[:]) -> Token[>..], bool {
                 i = i + 1;
             }
             var val: i64 = 0;
+            var fval: f64 = 0.0;
             var overflow = false;
             while i < n && is_digit(input[i]) {
                 let d: i64 = input[i] - '0';
-                // Guard against signed 64-bit integer overflow (i64::MAX = 9223372036854775807)
-                let max_div: i64 = if neg { 922337203685477580 } else { 922337203685477580 };
+                let max_div: i64 = 922337203685477580;
                 let max_rem: i64 = if neg { 8 } else { 7 };
                 if val > max_div || (val == max_div && d > max_rem) {
                     overflow = true;
-                    break;
+                } else {
+                    val = val * 10 + d;
                 }
-                val = val * 10 + d;
+                fval = fval * 10.0 + d;
                 if t.text_len < MAX_TOK_TEXT {
                     t.text[t.text_len] = input[i];
                     t.text_len = t.text_len + 1;
                 }
                 i = i + 1;
+            }
+            // Check for fractional part ('.' followed by digit) -> TOK_FLOAT
+            if i + 1 < n && input[i] == '.' && is_digit(input[i + 1]) {
+                if t.text_len < MAX_TOK_TEXT {
+                    t.text[t.text_len] = '.';
+                    t.text_len = t.text_len + 1;
+                }
+                i = i + 1;
+                var scale: f64 = 0.1;
+                while i < n && is_digit(input[i]) {
+                    let d: i64 = input[i] - '0';
+                    fval = fval + d * scale;
+                    scale = scale * 0.1;
+                    if t.text_len < MAX_TOK_TEXT {
+                        t.text[t.text_len] = input[i];
+                        t.text_len = t.text_len + 1;
+                    }
+                    i = i + 1;
+                }
+                if neg { fval = 0.0 - fval; }
+                t.kind = TOK_FLOAT;
+                t.float_val = fval;
+                toks.push(t);
+                continue;
             }
             if overflow {
                 toks.push(make_tok(TOK_ERROR, "integer literal out of 64-bit range", 0));
@@ -178,7 +205,7 @@ fn tokenize(input: const u8[:]) -> Token[>..], bool {
         }
         // Identifier or keyword
         if is_alpha(c) {
-            var t = Token { kind: TOK_IDENT, text: [0; 256], text_len: 0, int_val: 0 };
+            var t = Token { kind: TOK_IDENT, text: [0; 256], text_len: 0, int_val: 0, float_val: 0.0 };
             while i < n && is_alnum(input[i]) {
                 if t.text_len < MAX_TOK_TEXT {
                     t.text[t.text_len] = input[i];

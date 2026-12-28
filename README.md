@@ -47,7 +47,7 @@ Server RSS memory: **~8.8 MB**. Reproduce with `python3 bench/compare_sqlite.py`
 - **No multi-user RBAC:** Single shared server password (`LLAMADB_PASSWORD`); no roles, `GRANT`/`REVOKE`, or Row-Level Security.
 - **Single-process event loop:** Safe across up to 32 concurrent connections, without parallel multi-core query execution.
 - **Fixed flat limits:** Up to 64 tables, 16 columns/table, 256-byte text values, 64 buffer frames (512 KB).
-- **Missing SQL & types:** No `FLOAT`/`NUMERIC`/`TIMESTAMP`/`JSONB`, subqueries, CTEs (`WITH`), window functions, `FOREIGN KEY`, secondary indexes, or cost-based optimizer yet.
+- **Missing SQL & types:** No `TIMESTAMP`/`JSONB` native types yet (currently aliased to `TEXT`), no subqueries, CTEs (`WITH`), window functions, `FOREIGN KEY`, secondary indexes, or cost-based optimizer yet.
 - **Recovery scope:** Torn trailing WAL bytes are automatically trimmed and auto-commit writes survive `kill -9`, but full ARIES redo/undo replay for mid-transaction crashes is not implemented yet.
 
 ---
