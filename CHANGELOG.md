@@ -4,6 +4,10 @@ All notable changes to **LlamaDB** are documented in this file.
 
 ## [Unreleased] (on top of v0.1.4.0)
 ### Added
+- **`SERIAL` / `BIGSERIAL` / `SMALLSERIAL` auto-incrementing columns (`FLAG_SERIAL`):**
+  - Stored directly in `ColumnDef.flags` (zero catalog bloat, persists across restarts).
+  - Automatically assigns monotonic `next_row_id` when omitted on `INSERT INTO tbl (cols...) VALUES (...)`; reflected in `DESCRIBE` and `DUMP`.
+- **Backup fidelity (`DUMP`):** Now emits stored `DEFAULT <literal>` clauses (with `''` quote escaping) in generated `CREATE TABLE` DDL.
 - **Persistent column `DEFAULT` values (`CREATE TABLE ... DEFAULT <literal>`, `"DEF1"` catalog):**
   - Supports `INT64`, `FLOAT64` (incl. `INT→FLOAT` coercion), `TEXT` (up to 64 B), `BOOL`, and `NULL` defaults persisted in backward-compatible `"DEF1"` (`0x31464544`) catalog trailer.
   - Validates default type compatibility at `CREATE TABLE` time and applies defaults automatically to omitted columns in `INSERT INTO tbl (cols...) VALUES (...)`.

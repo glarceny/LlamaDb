@@ -315,6 +315,9 @@ fn parse_create_table(p: Parser&, toks: const sql_lexer::Token[:]) -> sql_ast::S
 
         if eat_kw(p, toks, "INT") || eat_kw(p, toks, "INTEGER") || eat_kw(p, toks, "BIGINT") || eat_kw(p, toks, "INT4") || eat_kw(p, toks, "INT8") || eat_kw(p, toks, "SMALLINT") {
             spec.col_type = catalog::COL_INT;
+        } else if eat_kw(p, toks, "SERIAL") || eat_kw(p, toks, "BIGSERIAL") || eat_kw(p, toks, "SMALLSERIAL") {
+            spec.col_type = catalog::COL_INT;
+            spec.flags = spec.flags | catalog::FLAG_SERIAL | catalog::FLAG_NOT_NULL;
         } else if eat_kw(p, toks, "FLOAT") || eat_kw(p, toks, "FLOAT8") || eat_kw(p, toks, "DOUBLE") || eat_kw(p, toks, "REAL") || eat_kw(p, toks, "NUMERIC") || eat_kw(p, toks, "DECIMAL") {
             spec.col_type = catalog::COL_FLOAT;
         } else if eat_kw(p, toks, "TEXT") || eat_kw(p, toks, "VARCHAR") || eat_kw(p, toks, "CHAR") || eat_kw(p, toks, "STRING") || eat_kw(p, toks, "UUID") || eat_kw(p, toks, "TIMESTAMP") || eat_kw(p, toks, "TIMESTAMPTZ") || eat_kw(p, toks, "JSON") || eat_kw(p, toks, "JSONB") {

@@ -1326,6 +1326,10 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
                     cs.append("NOT NULL");
                 }
             }
+            if (col.flags & catalog::FLAG_SERIAL) != 0 {
+                if cs.len > 0 { cs.append(" "); }
+                cs.append("SERIAL");
+            }
             r.values[2].kind = sql_ast::VAL_TEXT;
             r.values[2].text_len = catalog::copy_name(r.values[2].text[0..sql_ast::MAX_TEXT], cs);
             r.val_count = 3;
@@ -1484,6 +1488,12 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
                     return err_msg("type mismatch in INSERT VALUES");
                 }
                 row_vals[ci] = v;
+            }
+            // Auto-assign monotonic sequence value for omitted/NULL SERIAL columns.
+            for c in cc {
+                if (db.cat.tables[ti].columns[c].flags & catalog::FLAG_SERIAL) != 0 && row_vals[c].kind == sql_ast::VAL_NULL {
+                    row_vals[c] = sql_ast::int_value(db.cat.tables[ti].next_row_id);
+                }
             }
         } else {
             if st.value_count != cc {
@@ -3200,11 +3210,33 @@ fn try_pg_compat(db: Database&, sql: const u8[:]) -> QueryResult, bool {
                 let col = db.cat.tables[ti].columns[c];
                 ddl.append(col.name[0..col.name_len]);
                 ddl.push(' ');
-                ddl.append(catalog::type_name(col.col_type));
+                if (col.flags & catalog::FLAG_SERIAL) != 0 {
+                    ddl.append("SERIAL");
+                } else {
+                    ddl.append(catalog::type_name(col.col_type));
+                }
                 if (col.flags & catalog::FLAG_PRIMARY_KEY) != 0 { ddl.append(" PRIMARY KEY"); }
                 else {
                     if (col.flags & catalog::FLAG_UNIQUE) != 0 { ddl.append(" UNIQUE"); }
                     if (col.flags & catalog::FLAG_NOT_NULL) != 0 { ddl.append(" NOT NULL"); }
+                }
+                for di in db.cat.tables[ti].default_count {
+                    let df = db.cat.tables[ti].defaults[di];
+                    if df.col_idx == c {
+                        ddl.append(" DEFAULT ");
+                        if df.kind == sql_ast::VAL_INT { format(ddl, df.int_val); }
+                        else if df.kind == sql_ast::VAL_FLOAT { format(ddl, df.float_val); }
+                        else if df.kind == sql_ast::VAL_BOOL { ddl.append(if df.bool_val { "TRUE" } else { "FALSE" }); }
+                        else if df.kind == sql_ast::VAL_NULL { ddl.append("NULL"); }
+                        else if df.kind == sql_ast::VAL_TEXT {
+                            ddl.push('\'');
+                            for k in df.text_len {
+                                if df.text[k] == '\'' { ddl.push('\''); }
+                                ddl.push(df.text[k]);
+                            }
+                            ddl.push('\'');
+                        }
+                    }
                 }
                 for fk_i in db.cat.tables[ti].fk_count {
                     let fk = db.cat.tables[ti].fks[fk_i];

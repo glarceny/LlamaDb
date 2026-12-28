@@ -149,7 +149,16 @@ def main():
             assert p1.startswith("Budi|member|t|10|2.5"), p1
             p2 = run_psql("SELECT name, role, active, score, rating FROM profiles WHERE id = 2;").stdout.strip()
             assert p2.startswith("Sari|admin|t|99|2.5"), p2
-            ok("native FLOAT64, SHOW ALL/ROLES/FOREIGN KEYS, pg_stat_*, DEFAULT (DEF1), and DUMP verified")
+            prof_dump = run_psql("DUMP profiles;").stdout
+            assert "DEFAULT 'member'" in prof_dump and "DEFAULT TRUE" in prof_dump and "DEFAULT 10" in prof_dump, prof_dump
+            # 6e. SERIAL / BIGSERIAL auto-incrementing columns
+            assert run_psql("CREATE TABLE events (id SERIAL PRIMARY KEY, msg TEXT NOT NULL);").returncode == 0
+            assert run_psql("INSERT INTO events (msg) VALUES ('boot');").returncode == 0
+            assert run_psql("INSERT INTO events (msg) VALUES ('ready');").returncode == 0
+            ev_out = run_psql("SELECT id, msg FROM events ORDER BY id ASC;").stdout.strip().splitlines()
+            assert ev_out == ["1|boot", "2|ready"], ev_out
+            assert "SERIAL PRIMARY KEY" in run_psql("DUMP events;").stdout
+            ok("native FLOAT64, SHOW ALL/ROLES/FOREIGN KEYS, pg_stat_*, DEFAULT (DEF1), SERIAL, and DUMP verified")
         finally:
             proc.terminate()
             proc.wait(timeout=5)

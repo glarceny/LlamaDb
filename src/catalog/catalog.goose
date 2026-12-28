@@ -42,6 +42,7 @@ struct RoleDef {
 let FLAG_NOT_NULL: u8 = 1;
 let FLAG_UNIQUE: u8 = 2;
 let FLAG_PRIMARY_KEY: u8 = 4;
+let FLAG_SERIAL: u8 = 8;
 
 // Foreign key ON DELETE actions
 let FK_ON_DELETE_RESTRICT: u8 = 0;
