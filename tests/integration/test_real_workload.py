@@ -155,8 +155,9 @@ def main():
             assert run_psql("CREATE TABLE events (id SERIAL PRIMARY KEY, msg TEXT NOT NULL);").returncode == 0
             assert run_psql("INSERT INTO events (msg) VALUES ('boot');").returncode == 0
             assert run_psql("INSERT INTO events (msg) VALUES ('ready');").returncode == 0
+            assert run_psql("INSERT INTO events VALUES (NULL, 'pos_null');").returncode == 0
             ev_out = run_psql("SELECT id, msg FROM events ORDER BY id ASC;").stdout.strip().splitlines()
-            assert ev_out == ["1|boot", "2|ready"], ev_out
+            assert ev_out == ["1|boot", "2|ready", "3|pos_null"], ev_out
             assert "SERIAL PRIMARY KEY" in run_psql("DUMP events;").stdout
             ok("native FLOAT64, SHOW ALL/ROLES/FOREIGN KEYS, pg_stat_*, DEFAULT (DEF1), SERIAL, and DUMP verified")
         finally:

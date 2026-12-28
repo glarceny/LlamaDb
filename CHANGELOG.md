@@ -2,7 +2,9 @@
 
 All notable changes to **LlamaDB** are documented in this file.
 
-## [Unreleased] (on top of v0.1.4.0)
+## [0.1.5.0] — 2026-12-28
+### Fixed
+- **Positional `INSERT` with explicit `NULL` on `SERIAL` columns:** Moved `FLAG_SERIAL` sequence auto-assignment outside the `insert_col_count > 0` branch so both named-column and positional `INSERT INTO t VALUES (NULL, ...)` auto-assign `next_row_id`.
 ### Added
 - **`SERIAL` / `BIGSERIAL` / `SMALLSERIAL` auto-incrementing columns (`FLAG_SERIAL`):**
   - Stored directly in `ColumnDef.flags` (zero catalog bloat, persists across restarts).

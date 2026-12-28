@@ -1098,7 +1098,7 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         for i in db.cat.table_count {
             if !db.cat.tables[i].dropped { active_tables = active_tables + 1; }
         }
-        push_stat_row(res, 1, "version", "0.1.4.0");
+        push_stat_row(res, 1, "version", "0.1.5.0");
         push_stat_int(res, 2, "page_size", page::PAGE_SIZE);
         push_stat_int(res, 3, "buffer_frames", buffer::MAX_FRAMES);
         push_stat_int(res, 4, "next_page_id", db.dm.next_page_id as! i64);
@@ -1259,7 +1259,7 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             res.col_types[0] = catalog::COL_TEXT;
             var v = sql_ast::empty_value();
             v.kind = sql_ast::VAL_TEXT;
-            v.text_len = catalog::copy_name(v.text[0..sql_ast::MAX_TEXT], "LlamaDB 0.1.4.0 (Goose systems engine, PG wire v3)");
+            v.text_len = catalog::copy_name(v.text[0..sql_ast::MAX_TEXT], "LlamaDB 0.1.5.0 (Goose systems engine, PG wire v3)");
             r.values[0] = v;
         } else if st.expr_is_uuidv7 {
             res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "uuidv7");
@@ -1489,12 +1489,6 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
                 }
                 row_vals[ci] = v;
             }
-            // Auto-assign monotonic sequence value for omitted/NULL SERIAL columns.
-            for c in cc {
-                if (db.cat.tables[ti].columns[c].flags & catalog::FLAG_SERIAL) != 0 && row_vals[c].kind == sql_ast::VAL_NULL {
-                    row_vals[c] = sql_ast::int_value(db.cat.tables[ti].next_row_id);
-                }
-            }
         } else {
             if st.value_count != cc {
                 return err_msg("column count does not match value count");
@@ -1513,6 +1507,19 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
                     return err_msg("type mismatch in INSERT VALUES");
                 }
                 row_vals[c] = v;
+            }
+        }
+        // Auto-assign monotonic sequence value for omitted or explicit-NULL SERIAL columns.
+        for c in cc {
+            if (db.cat.tables[ti].columns[c].flags & catalog::FLAG_SERIAL) != 0 && row_vals[c].kind == sql_ast::VAL_NULL {
+                row_vals[c] = sql_ast::int_value(db.cat.tables[ti].next_row_id);
+            }
+        }
+
+        // Auto-assign monotonic sequence value for explicit-NULL SERIAL columns.
+        for c in cc {
+            if (db.cat.tables[ti].columns[c].flags & catalog::FLAG_SERIAL) != 0 && row_vals[c].kind == sql_ast::VAL_NULL {
+                row_vals[c] = sql_ast::int_value(db.cat.tables[ti].next_row_id);
             }
         }
 
@@ -2437,6 +2444,13 @@ fn try_fast_insert(db: Database&, sql: const u8[:]) -> QueryResult, bool {
             break;
         }
 
+        // Auto-assign monotonic sequence value for explicit-NULL SERIAL columns.
+        for c in cc {
+            if (db.cat.tables[ti].columns[c].flags & catalog::FLAG_SERIAL) != 0 && row_vals[c].kind == sql_ast::VAL_NULL {
+                row_vals[c] = sql_ast::int_value(db.cat.tables[ti].next_row_id);
+            }
+        }
+
         let cerr, cok = check_constraints(db, ti, row_vals[0..cc], -1);
         if !cok {
             // Check if trailing ON CONFLICT DO NOTHING follows (single-row fallback).
@@ -3300,7 +3314,7 @@ fn try_pg_compat(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     pos = 0;
     if fp_eat_kw(sql, pos, "SHOW") {
         if fp_eat_kw(sql, pos, "SERVER_VERSION") {
-            return single_text_res("server_version", "16.0 (LlamaDB 0.1.4.0)"), true;
+            return single_text_res("server_version", "16.0 (LlamaDB 0.1.5.0)"), true;
         }
         if fp_eat_kw(sql, pos, "SERVER_ENCODING") {
             return single_text_res("server_encoding", "UTF8"), true;
@@ -3324,7 +3338,7 @@ fn try_pg_compat(db: Database&, sql: const u8[:]) -> QueryResult, bool {
             res.col_names[1].len = catalog::copy_name(res.col_names[1].data[0..64], "setting");
             res.col_types[0] = catalog::COL_TEXT;
             res.col_types[1] = catalog::COL_TEXT;
-            push_stat_row(res, 0, "server_version", "16.0 (LlamaDB 0.1.4.0)");
+            push_stat_row(res, 0, "server_version", "16.0 (LlamaDB 0.1.5.0)");
             push_stat_row(res, 1, "server_encoding", "UTF8");
             push_stat_row(res, 2, "client_encoding", "UTF8");
             push_stat_row(res, 3, "transaction_isolation", "read committed");
