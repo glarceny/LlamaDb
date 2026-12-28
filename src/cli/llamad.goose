@@ -1,7 +1,7 @@
 // LlamaDB Server Daemon — llamad (PostgreSQL Wire Protocol v3 over TCP)
 //
 // Usage:
-//   llamad <db_path> [port] [--bind-all] [--unix <socket_path>] [--password <secret>]
+//   llamad <db_path> [port] [--bind-all] [--unix <socket_path>] [--ssl-cert <pem> --ssl-key <pem>] [--password <secret>]
 import std;
 import os;
 import llamadb from "../..";
@@ -37,8 +37,8 @@ fn parse_port(s: const u8[:]) -> i32, bool {
 fn main() {
     let argv = args();
     if argv.len < 2 {
-        print("LlamaDB v0.1.0.0 — llamad server (PostgreSQL Wire Protocol v3, TCP or Unix socket)");
-        print("Usage: llamad <db_path> [port] [--bind-all] [--unix <socket_path>] [--password <secret>]");
+        print("LlamaDB v0.1.0.0 — llamad server (PostgreSQL Wire Protocol v3, TCP/TLS or Unix socket)");
+        print("Usage: llamad <db_path> [port] [--bind-all] [--unix <socket_path>] [--ssl-cert <pem> --ssl-key <pem>] [--password <secret>]");
         return;
     }
     let db_path = argv[1];
@@ -46,6 +46,8 @@ fn main() {
     var bind_all: i32 = 0;
     var insecure_trust: bool = false;
     var unix_path: u8[>..] = [];
+    var ssl_cert: u8[>..] = [];
+    var ssl_key: u8[>..] = [];
     var password: u8[>..] = [];
     // Prefer LLAMADB_PASSWORD env var so secrets never appear in `ps aux`.
     env("LLAMADB_PASSWORD", password);
@@ -59,6 +61,14 @@ fn main() {
             ai = ai + 1;
             unix_path.clear();
             unix_path.append(argv[ai]);
+        } else if catalog::str_eq(argv[ai], "--ssl-cert") && ai + 1 < argv.len {
+            ai = ai + 1;
+            ssl_cert.clear();
+            ssl_cert.append(argv[ai]);
+        } else if catalog::str_eq(argv[ai], "--ssl-key") && ai + 1 < argv.len {
+            ai = ai + 1;
+            ssl_key.clear();
+            ssl_key.append(argv[ai]);
         } else if catalog::str_eq(argv[ai], "--password") && ai + 1 < argv.len {
             ai = ai + 1;
             password.clear();
@@ -70,6 +80,16 @@ fn main() {
             port = p;
         }
         ai = ai + 1;
+    }
+
+    // Initialize native TLS 1.2/1.3 when --ssl-cert and --ssl-key are provided.
+    if ssl_cert.len > 0 || ssl_key.len > 0 {
+        if ssl_cert.len == 0 || ssl_key.len == 0 {
+            abort("both --ssl-cert and --ssl-key are required for TLS");
+        }
+        if pal_net::tls_init(ssl_cert[0..ssl_cert.len], ssl_key[0..ssl_key.len]) != 0 {
+            abort("failed to initialize TLS certificate/key (check PEM files and OpenSSL build)");
+        }
     }
 
     // Fail-closed security default: refuse exposing unauthenticated trust auth on 0.0.0.0.
@@ -95,11 +115,12 @@ fn main() {
     }
 
     let auth_mode = if password.len > 0 { "scram-sha-256" } else { "trust" };
+    let tls_mode = if pal_net::tls_enabled() != 0 { "tls-1.2+" } else { "off" };
     if use_unix {
-        print("LlamaDB v0.1.0.0 server listening on unix:", unix_path, " (PG Wire v3, auth=", auth_mode, ", multi-client poll)");
+        print("LlamaDB v0.1.0.0 server listening on unix:", unix_path, " (PG Wire v3, auth=", auth_mode, ", tls=", tls_mode, ")");
     } else {
         let host = if bind_all != 0 { "0.0.0.0" } else { "127.0.0.1" };
-        print("LlamaDB v0.1.0.0 server listening on ", host, ":", port, " (PG Wire v3, auth=", auth_mode, ", multi-client poll)");
+        print("LlamaDB v0.1.0.0 server listening on ", host, ":", port, " (PG Wire v3, auth=", auth_mode, ", tls=", tls_mode, ")");
     }
     print("Database file: ", db_path);
     if db.wm.truncated_bytes > 0 {

@@ -403,8 +403,14 @@ fn handle_startup(cfd: i32, conn_id: u32, expected_password: const u8[:]) -> boo
         let msg_len = codec::get_u32be(hdr8[0..8], 0) as i64;
         let proto = codec::get_u32be(hdr8[0..8], 4);
         if proto == SSL_REQUEST_CODE {
-            var no_ssl: u8[1] = ['N'];
-            if pal_net::tcp_write_all(cfd, no_ssl[0..1]) != 1 { return false; }
+            if pal_net::tls_enabled() != 0 {
+                var yes_ssl: u8[1] = ['S'];
+                if pal_net::tcp_write_all(cfd, yes_ssl[0..1]) != 1 { return false; }
+                if pal_net::tls_accept(cfd) != 0 { return false; }
+            } else {
+                var no_ssl: u8[1] = ['N'];
+                if pal_net::tcp_write_all(cfd, no_ssl[0..1]) != 1 { return false; }
+            }
             continue;
         }
         if proto != PROTO_V3_CODE || msg_len < 8 || msg_len > 65536 {
@@ -590,6 +596,24 @@ fn empty_client() -> ClientState {
 // Handles a single protocol message on an already-authenticated client socket.
 // Per-client prepared/bound SQL prevents cross-client query interference.
 // Returns true to keep the connection open, false to close it.
+fn is_readonly_select(q: const u8[:]) -> bool {
+    var lo: i64 = 0;
+    var hi: i64 = q.len;
+    while lo < hi && (q[lo] == ' ' || q[lo] == '\t' || q[lo] == '\n' || q[lo] == '\r') { lo = lo + 1; }
+    while hi > lo && (q[hi - 1] == ' ' || q[hi - 1] == '\t' || q[hi - 1] == '\n' || q[hi - 1] == '\r' || q[hi - 1] == ';') { hi = hi - 1; }
+    if hi - lo < 7 { return false; }
+    let s = q[lo..hi];
+    if !catalog::str_eq_ci(s[0..6], "SELECT") { return false; }
+    if s[6] != ' ' && s[6] != '\t' && s[6] != '\n' && s[6] != '*' && s[6] != '(' { return false; }
+    // Ensure single statement (no semicolon smuggling outside single quotes).
+    var in_q = false;
+    for i in s.len {
+        if s[i] == '\'' { in_q = !in_q; continue; }
+        if !in_q && s[i] == ';' { return false; }
+    }
+    return true;
+}
+
 fn handle_one_message(db: sql_exec::Database&, cs: ClientState&, tx_owner_fd: i32&) -> bool {
     let cfd = cs.cfd;
     var msg_hdr: u8[5] = [0; 5];
@@ -608,14 +632,26 @@ fn handle_one_message(db: sql_exec::Database&, cs: ClientState&, tx_owner_fd: i3
         return false; // Terminate
     }
     if tag == 'Q' {
+        var qlen = body_len;
+        while qlen > 0 && body[qlen - 1] == 0 { qlen = qlen - 1; }
         if db.tm.active && tx_owner_fd >= 0 && tx_owner_fd != cfd {
+            if is_readonly_select(body[0..qlen]) {
+                // Non-blocking MVCC snapshot read: sees committed state before writer's active TX.
+                db.read_snapshot_tx = db.tm.current_tx_id;
+                let res = sql_exec::execute_sql(db, body[0..qlen]);
+                db.read_snapshot_tx = 0;
+                var out_snap: u8[>..] = [];
+                append_result(out_snap, res);
+                var zb: u8[1] = ['I'];
+                append_msg(out_snap, 'Z', zb[0..1]);
+                return pal_net::tcp_write_all(cfd, out_snap[0..out_snap.len]) == out_snap.len;
+            }
             var out_busy: u8[>..] = [];
             append_error(out_busy, "25001", "another client holds the active transaction");
             var zb: u8[1] = ['T'];
             append_msg(out_busy, 'Z', zb[0..1]);
             return pal_net::tcp_write_all(cfd, out_busy[0..out_busy.len]) == out_busy.len;
         }
-        var qlen = body_len;
         while qlen > 0 && body[qlen - 1] == 0 { qlen = qlen - 1; }
         let query = body[0..qlen];
         var out: u8[>..] = [];
@@ -724,6 +760,12 @@ fn handle_one_message(db: sql_exec::Database&, cs: ClientState&, tx_owner_fd: i3
         return send_no_data(cfd);
     } else if tag == 'E' {
         if db.tm.active && tx_owner_fd >= 0 && tx_owner_fd != cfd {
+            if is_readonly_select(cs.bound_sql[0..cs.bound_len]) {
+                db.read_snapshot_tx = db.tm.current_tx_id;
+                let res = sql_exec::execute_sql(db, cs.bound_sql[0..cs.bound_len]);
+                db.read_snapshot_tx = 0;
+                return send_result(cfd, res);
+            }
             return send_error(cfd, "25001", "another client holds the active transaction");
         }
         if cs.bound_len == 0 {

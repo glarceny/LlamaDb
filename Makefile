@@ -3,6 +3,15 @@ CC ?= cc
 CFLAGS ?= -O2 -Wall -Wextra -Wno-unused-function -Wno-attributes -Wno-unused-variable -Wno-unused-const-variable
 BUILD_DIR := build
 
+# Auto-enable native TLS 1.2/1.3 (OpenSSL) when libssl-dev headers are available.
+ifneq ($(wildcard /usr/include/openssl/ssl.h),)
+  TLS_CFLAGS := -DLLAMADB_ENABLE_TLS
+  TLS_LIBS := -lssl -lcrypto
+else
+  TLS_CFLAGS :=
+  TLS_LIBS :=
+endif
+
 .PHONY: all check test test-storage test-v0010 test-advanced test-v2 test-v3 test-v4 test-pgwire build-cli build-server clean
 
 all: build-cli build-server test
@@ -27,7 +36,7 @@ build-server:
 	@mkdir -p $(BUILD_DIR)
 	$(GOOSE) --emit-runtime $(BUILD_DIR)/goose_runtime.c
 	$(GOOSE) --include pal/io/pal_io.h --include pal/net/pal_net.h --include pal/crypto/pal_crypto.h -o $(BUILD_DIR)/llamad.c src/cli/llamad.goose
-	$(CC) $(CFLAGS) $(BUILD_DIR)/llamad.c $(BUILD_DIR)/goose_runtime.c -o $(BUILD_DIR)/llamad -lm -pthread
+	$(CC) $(CFLAGS) $(TLS_CFLAGS) $(BUILD_DIR)/llamad.c $(BUILD_DIR)/goose_runtime.c -o $(BUILD_DIR)/llamad -lm -pthread $(TLS_LIBS)
 
 test-storage:
 	@mkdir -p $(BUILD_DIR)

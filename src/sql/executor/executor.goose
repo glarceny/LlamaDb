@@ -20,6 +20,7 @@ struct Database {
     wm: wal::WalManager,
     tm: tx::TxManager,
     cat: catalog::Catalog,
+    read_snapshot_tx: u64,
     is_open: bool,
 }
 
@@ -81,13 +82,13 @@ fn open_db(path: const u8[:]) -> Database, bool {
     var bp = buffer::create();
     var empty_wm = wal::WalManager { fd: -1, next_lsn: 1, write_offset: 0, records_written: 0, truncated_bytes: 0, uncommitted_txs: 0, buf: [0; 16384], buf_len: 0, is_open: false };
     if !dok {
-        return Database { dm: dm, bp: bp, wm: empty_wm, tm: tx::create(), cat: catalog::create(), is_open: false }, false;
+        return Database { dm: dm, bp: bp, wm: empty_wm, tm: tx::create(), cat: catalog::create(), read_snapshot_tx: 0, is_open: false }, false;
     }
     let wm, wok = wal::open(wal_path);
     if !wok {
         var dm_tmp = dm;
         disk::close(dm_tmp);
-        return Database { dm: dm_tmp, bp: bp, wm: wm, tm: tx::create(), cat: catalog::create(), is_open: false }, false;
+        return Database { dm: dm_tmp, bp: bp, wm: wm, tm: tx::create(), cat: catalog::create(), read_snapshot_tx: 0, is_open: false }, false;
     }
     var dm_mut = dm;
     let cat, cok = catalog::load(bp, dm_mut);
@@ -95,9 +96,9 @@ fn open_db(path: const u8[:]) -> Database, bool {
         var wm_tmp = wm;
         wal::close(wm_tmp);
         disk::close(dm_mut);
-        return Database { dm: dm_mut, bp: bp, wm: wm_tmp, tm: tx::create(), cat: cat, is_open: false }, false;
+        return Database { dm: dm_mut, bp: bp, wm: wm_tmp, tm: tx::create(), cat: cat, read_snapshot_tx: 0, is_open: false }, false;
     }
-    return Database { dm: dm_mut, bp: bp, wm: wm, tm: tx::create(), cat: cat, is_open: true }, true;
+    return Database { dm: dm_mut, bp: bp, wm: wm, tm: tx::create(), cat: cat, read_snapshot_tx: 0, is_open: true }, true;
 }
 
 fn close_db(db: Database&) {
@@ -139,10 +140,25 @@ fn encode_tuple(xmin: u64, row_id: i64, values: const sql_ast::Value[:], val_cou
     return out;
 }
 
-fn decode_tuple(raw: const u8[:], tbl: catalog::TableDef&) -> Row, bool {
+// MVCC snapshot visibility decoder:
+//   snap_tx == 0: writer/owner view (sees own uncommitted inserts & hides own deletes).
+//   snap_tx  > 0: concurrent reader snapshot (hides uncommitted inserts where xmin == snap_tx,
+//                 keeps visible uncommitted deletes/updates where xmax == snap_tx).
+fn decode_tuple_snap(raw: const u8[:], tbl: catalog::TableDef&, snap_tx: u64) -> Row, bool {
     var row = empty_row(0);
     if raw.len < TUP_HDR_SIZE { return row, false; }
-    if raw[0] != 1 { return row, false; }
+    let alive = raw[0];
+    if snap_tx == 0 {
+        if alive != 1 { return row, false; }
+    } else {
+        let xmin = codec::get_u64le(raw, 1);
+        let xmax = codec::get_u64le(raw, 9);
+        if alive == 1 {
+            if xmin == snap_tx { return row, false; }
+        } else {
+            if !(xmax == snap_tx && xmin != snap_tx) { return row, false; }
+        }
+    }
     row.row_id = codec::get_u64le(raw, 17) as! i64;
     var pos: i64 = TUP_HDR_SIZE;
     for c in tbl.col_count {
@@ -180,6 +196,10 @@ fn decode_tuple(raw: const u8[:], tbl: catalog::TableDef&) -> Row, bool {
         row.val_count = c + 1;
     }
     return row, true;
+}
+
+fn decode_tuple(raw: const u8[:], tbl: catalog::TableDef&) -> Row, bool {
+    return decode_tuple_snap(raw, tbl, 0);
 }
 
 fn compare_values(a: const sql_ast::Value, b: const sql_ast::Value) -> i32 {
@@ -533,7 +553,7 @@ fn load_table_rows(db: Database&, ti: i64) -> Row[>..] {
         if !ok { continue; }
         let raw, tok = page::get_tuple(buffer::frame_slice(db.bp, f), slots[i] as i64);
         if tok {
-            let row, dok = decode_tuple(raw, db.cat.tables[ti]);
+            let row, dok = decode_tuple_snap(raw, db.cat.tables[ti], db.read_snapshot_tx);
             if dok { out.push(row); }
         }
         buffer::unpin_page(db.bp, f, false);
@@ -1143,7 +1163,7 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
                     if fok {
                         let raw, tok = page::get_tuple(buffer::frame_slice(db.bp, f), rs as i64);
                         if tok {
-                            let row, dok = decode_tuple(raw, db.cat.tables[ti]);
+                            let row, dok = decode_tuple_snap(raw, db.cat.tables[ti], db.read_snapshot_tx);
                             if dok && row.values[pci].kind == sql_ast::VAL_INT && row.values[pci].int_val == p0.val.int_val {
                                 combined.push(row);
                                 used_pk_fast_path = true;

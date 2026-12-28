@@ -21,6 +21,69 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#ifdef LLAMADB_ENABLE_TLS
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+
+static SSL_CTX *g_tls_ctx = NULL;
+static SSL *g_ssl_table[1024];
+
+static int32_t pal_tls_init(sl_u8 cert_path, sl_u8 key_path) {
+    char cbuf[512], kbuf[512];
+    if (cert_path.len <= 0 || cert_path.len >= (int64_t)sizeof(cbuf)) return -1;
+    if (key_path.len <= 0 || key_path.len >= (int64_t)sizeof(kbuf)) return -1;
+    memcpy(cbuf, cert_path.data, (size_t)cert_path.len);
+    cbuf[cert_path.len] = '\0';
+    memcpy(kbuf, key_path.data, (size_t)key_path.len);
+    kbuf[key_path.len] = '\0';
+
+    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+    if (!ctx) return -1;
+    if (!SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION)) {
+        SSL_CTX_free(ctx);
+        return -1;
+    }
+    if (SSL_CTX_use_certificate_chain_file(ctx, cbuf) <= 0) {
+        SSL_CTX_free(ctx);
+        return -1;
+    }
+    if (SSL_CTX_use_PrivateKey_file(ctx, kbuf, SSL_FILETYPE_PEM) <= 0) {
+        SSL_CTX_free(ctx);
+        return -1;
+    }
+    if (!SSL_CTX_check_private_key(ctx)) {
+        SSL_CTX_free(ctx);
+        return -1;
+    }
+    if (g_tls_ctx) SSL_CTX_free(g_tls_ctx);
+    g_tls_ctx = ctx;
+    return 0;
+}
+
+static int32_t pal_tls_enabled(void) {
+    return g_tls_ctx ? 1 : 0;
+}
+
+static int32_t pal_tls_accept(int32_t fd) {
+    if (!g_tls_ctx || fd < 0 || fd >= 1024) return -1;
+    SSL *ssl = SSL_new(g_tls_ctx);
+    if (!ssl) return -1;
+    if (SSL_set_fd(ssl, fd) != 1 || SSL_accept(ssl) != 1) {
+        SSL_free(ssl);
+        return -1;
+    }
+    g_ssl_table[fd] = ssl;
+    return 0;
+}
+#else
+static int32_t pal_tls_init(sl_u8 cert_path, sl_u8 key_path) {
+    (void)cert_path; (void)key_path;
+    return -1;
+}
+static int32_t pal_tls_enabled(void) { return 0; }
+static int32_t pal_tls_accept(int32_t fd) { (void)fd; return -1; }
+#endif
+
 /* Opens a Unix Domain Socket listener (owner-only 0600, bypasses TCP/IP stack). */
 static int32_t pal_unix_listen(sl_u8 path) {
     if (path.len <= 0 || path.len >= (int64_t)sizeof(((struct sockaddr_un *)0)->sun_path)) {
@@ -239,9 +302,15 @@ static int32_t pal_tcp_accept(int32_t listen_fd) {
     }
 }
 
-/* Reads up to buf.len bytes from socket. Returns >0, 0 on EOF, or -1 on error. */
+/* Reads up to buf.len bytes from socket (or active TLS session). Returns >0, 0 on EOF, or -1 on error. */
 static int64_t pal_tcp_read(int32_t fd, sl_u8 buf) {
     if (fd < 0 || buf.len <= 0) return -1;
+#ifdef LLAMADB_ENABLE_TLS
+    if (fd < 1024 && g_ssl_table[fd]) {
+        int n = SSL_read(g_ssl_table[fd], buf.data, (int)buf.len);
+        return (n > 0) ? (int64_t)n : (n == 0 ? 0 : -1);
+    }
+#endif
     for (;;) {
         ssize_t n = recv(fd, buf.data, (size_t)buf.len, 0);
         if (n < 0) {
@@ -252,10 +321,20 @@ static int64_t pal_tcp_read(int32_t fd, sl_u8 buf) {
     }
 }
 
-/* Reads exactly buf.len bytes. Returns buf.len on success, 0 on EOF, -1 on error. */
+/* Reads exactly buf.len bytes (or active TLS session). Returns buf.len on success, 0 on EOF, -1 on error. */
 static int64_t pal_tcp_read_exact(int32_t fd, sl_u8 buf) {
     if (fd < 0) return -1;
     int64_t total = 0;
+#ifdef LLAMADB_ENABLE_TLS
+    if (fd < 1024 && g_ssl_table[fd]) {
+        while (total < buf.len) {
+            int n = SSL_read(g_ssl_table[fd], buf.data + total, (int)(buf.len - total));
+            if (n <= 0) return (n == 0) ? 0 : -1;
+            total += (int64_t)n;
+        }
+        return total;
+    }
+#endif
     while (total < buf.len) {
         ssize_t n = recv(fd, buf.data + total, (size_t)(buf.len - total), 0);
         if (n < 0) {
@@ -268,10 +347,20 @@ static int64_t pal_tcp_read_exact(int32_t fd, sl_u8 buf) {
     return total;
 }
 
-/* Writes all buf.len bytes to socket. Returns buf.len on success or -1 on error. */
+/* Writes all buf.len bytes to socket (or active TLS session). Returns buf.len on success or -1 on error. */
 static int64_t pal_tcp_write_all(int32_t fd, sl_u8 buf) {
     if (fd < 0) return -1;
     int64_t total = 0;
+#ifdef LLAMADB_ENABLE_TLS
+    if (fd < 1024 && g_ssl_table[fd]) {
+        while (total < buf.len) {
+            int n = SSL_write(g_ssl_table[fd], buf.data + total, (int)(buf.len - total));
+            if (n <= 0) return -1;
+            total += (int64_t)n;
+        }
+        return total;
+    }
+#endif
     while (total < buf.len) {
         ssize_t n = send(fd, buf.data + total, (size_t)(buf.len - total), MSG_NOSIGNAL);
         if (n < 0) {
@@ -286,6 +375,13 @@ static int64_t pal_tcp_write_all(int32_t fd, sl_u8 buf) {
 
 static int32_t pal_tcp_close(int32_t fd) {
     if (fd < 0) return -1;
+#ifdef LLAMADB_ENABLE_TLS
+    if (fd < 1024 && g_ssl_table[fd]) {
+        SSL_shutdown(g_ssl_table[fd]);
+        SSL_free(g_ssl_table[fd]);
+        g_ssl_table[fd] = NULL;
+    }
+#endif
     return (int32_t)close(fd);
 }
 
