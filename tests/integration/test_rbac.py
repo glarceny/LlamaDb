@@ -142,6 +142,11 @@ def main():
             assert qa2("GRANT SELECT ON items TO analyst;").returncode == 0
             assert qrole2("analyst", "newpw", "SELECT COUNT(*) FROM items;").stdout.strip() == "4"
             assert "permission denied" in qrole2("analyst", "newpw", "SELECT body FROM secret_notes;").stderr
+            # JOIN against ungranted table must also be blocked (42501)
+            assert "permission denied" in qrole2("analyst", "newpw", "SELECT items.name, secret_notes.body FROM items JOIN secret_notes ON items.id = secret_notes.id;").stderr
+            assert qa2("GRANT SELECT ON secret_notes TO analyst;").returncode == 0
+            assert "classified" in qrole2("analyst", "newpw", "SELECT items.name, secret_notes.body FROM items JOIN secret_notes ON items.id = secret_notes.id;").stdout
+            assert qa2("REVOKE SELECT ON secret_notes FROM analyst;").returncode == 0
             assert qa2("REVOKE SELECT ON items FROM analyst;").returncode == 0
             assert "permission denied" in qrole2("analyst", "newpw", "SELECT COUNT(*) FROM items;").stderr
             assert qa2("DROP ROLE analyst;").returncode == 0

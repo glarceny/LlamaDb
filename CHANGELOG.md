@@ -2,11 +2,11 @@
 
 All notable changes to **LlamaDB** are documented in this file.
 
-## [Unreleased] (on top of v0.1.3.0)
+## [0.1.4.0] — 2026-12-28
 ### Added
 - **Per-table RBAC ACL (`GRANT/REVOKE <priv> ON <table> TO/FROM <role>`, `"ACL1"` catalog):**
   - Added `table_privs: u8[64]` per role with backward-compatible `"ACL1"` (`0x314C4341`) catalog serialization and active-table remapping across dropped tables.
-  - Enforced per-table `SELECT`/`INSERT`/`UPDATE`/`DELETE` checks in `pgwire.goose` (while keeping `GRANT ... ON ALL TABLES` working identically).
+  - Enforced per-table `SELECT`/`INSERT`/`UPDATE`/`DELETE` checks (including every `JOIN` target table) in `pgwire.goose`, while keeping `GRANT ... ON ALL TABLES` working identically.
 
 ### Security
 - **Socket & TLS hardening (`pal/net/pal_net.h`, `pgwire.goose`):**

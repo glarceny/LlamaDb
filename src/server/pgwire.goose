@@ -598,7 +598,7 @@ fn handle_startup(
             out_is_super = true;
         }
         if !send_auth_ok(cfd) { return false; }
-        if !send_param_status(cfd, "server_version", "16.0 (LlamaDB 0.1.3.0)") { return false; }
+        if !send_param_status(cfd, "server_version", "16.0 (LlamaDB 0.1.4.0)") { return false; }
         if !send_param_status(cfd, "client_encoding", "UTF8") { return false; }
         if !send_param_status(cfd, "standard_conforming_strings", "on") { return false; }
         var sec_buf: u8[4] = [0; 4];
@@ -853,10 +853,38 @@ fn check_role_allowed(db: sql_exec::Database&, cs: const ClientState&, q: const 
     else { return false; }
     if (global_privs & needed) != 0 { return true; }
     let ti = find_dml_target_table(db, q, kw, hi);
-    if ti >= 0 {
-        return (db.cat.roles[ridx].table_privs[ti] & needed) != 0;
+    if ti < 0 { return false; }
+    if (db.cat.roles[ridx].table_privs[ti] & needed) == 0 {
+        return false;
     }
-    return false;
+    // For SELECT queries, also verify SELECT privilege on every JOIN target table.
+    if needed == catalog::PRIV_SELECT {
+        var pos = hi;
+        var in_q = false;
+        while pos < q.len {
+            if q[pos] == '\'' { in_q = !in_q; pos = pos + 1; continue; }
+            if !in_q && is_ident_char(q[pos]) {
+                let w0 = pos;
+                while pos < q.len && is_ident_char(q[pos]) { pos = pos + 1; }
+                if catalog::str_eq_ci(q[w0..pos], "JOIN") {
+                    while pos < q.len && (q[pos] == ' ' || q[pos] == '\t' || q[pos] == '\n' || q[pos] == '\r') { pos = pos + 1; }
+                    let jt0 = pos;
+                    while pos < q.len && is_ident_char(q[pos]) { pos = pos + 1; }
+                    if pos > jt0 {
+                        let jti = catalog::find_table(db.cat, q[jt0..pos]);
+                        if jti < 0 || (db.cat.roles[ridx].table_privs[jti] & catalog::PRIV_SELECT) == 0 {
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            pos = pos + 1;
+        }
+    }
+    return true;
 }
 
 // Handles a single protocol message on an already-authenticated client socket.
