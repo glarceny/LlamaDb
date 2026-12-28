@@ -166,12 +166,144 @@ fn handle_startup(cfd: i32, conn_id: u32) -> bool {
     return false;
 }
 
+fn send_empty_query(cfd: i32) -> bool {
+    var empty: u8[0] = [];
+    return send_msg(cfd, 'I', empty[0..0]);
+}
+
+fn send_parse_complete(cfd: i32) -> bool {
+    var empty: u8[0] = [];
+    return send_msg(cfd, '1', empty[0..0]);
+}
+
+fn send_bind_complete(cfd: i32) -> bool {
+    var empty: u8[0] = [];
+    return send_msg(cfd, '2', empty[0..0]);
+}
+
+fn send_close_complete(cfd: i32) -> bool {
+    var empty: u8[0] = [];
+    return send_msg(cfd, '3', empty[0..0]);
+}
+
+fn send_no_data(cfd: i32) -> bool {
+    var empty: u8[0] = [];
+    return send_msg(cfd, 'n', empty[0..0]);
+}
+
+fn send_param_desc(cfd: i32, param_count: u16) -> bool {
+    var p: u8[>..] = [];
+    push_u16be(p, param_count);
+    for _ in param_count {
+        push_u32be(p, 0); // unspecified OID, inferred from SQL
+    }
+    return send_msg(cfd, 't', p[0..p.len]);
+}
+
+fn find_cstr_end(buf: const u8[:], start: i64) -> i64 {
+    var i = start;
+    while i < buf.len && buf[i] != 0 { i = i + 1; }
+    return i;
+}
+
+// Counts highest $N placeholder (1-based) outside single-quoted literals.
+fn count_placeholders(sql: const u8[:]) -> i64 {
+    var max_p: i64 = 0;
+    var in_q = false;
+    var i: i64 = 0;
+    while i < sql.len {
+        if sql[i] == '\'' { in_q = !in_q; i = i + 1; continue; }
+        if !in_q && sql[i] == '$' && i + 1 < sql.len && sql[i + 1] >= '1' && sql[i + 1] <= '9' {
+            var n: i64 = 0;
+            var j = i + 1;
+            while j < sql.len && sql[j] >= '0' && sql[j] <= '9' {
+                n = n * 10 + (sql[j] - '0');
+                j = j + 1;
+            }
+            if n > max_p { max_p = n; }
+            i = j;
+            continue;
+        }
+        i = i + 1;
+    }
+    return max_p;
+}
+
+fn is_raw_literal(s: const u8[:]) -> bool {
+    if s.len == 0 { return false; }
+    if catalog::str_eq_ci(s, "TRUE") || catalog::str_eq_ci(s, "FALSE") { return true; }
+    var i: i64 = 0;
+    if s[0] == '-' {
+        if s.len == 1 { return false; }
+        i = 1;
+    }
+    while i < s.len {
+        if s[i] < '0' || s[i] > '9' { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Substitutes $1, $2, ... safely into a SQL string using text-format Bind params.
+fn bind_params(
+    tmpl: const u8[:],
+    param_buf: const u8[:],
+    param_off: const i64[:],
+    param_len: const i64[:],
+    param_count: i64
+) -> u8[>..] {
+    var out: u8[>..] = [];
+    var in_q = false;
+    var i: i64 = 0;
+    while i < tmpl.len {
+        if tmpl[i] == '\'' {
+            in_q = !in_q;
+            out.push(tmpl[i]);
+            i = i + 1;
+            continue;
+        }
+        if !in_q && tmpl[i] == '$' && i + 1 < tmpl.len && tmpl[i + 1] >= '1' && tmpl[i + 1] <= '9' {
+            var n: i64 = 0;
+            var j = i + 1;
+            while j < tmpl.len && tmpl[j] >= '0' && tmpl[j] <= '9' {
+                n = n * 10 + (tmpl[j] - '0');
+                j = j + 1;
+            }
+            if n >= 1 && n <= param_count {
+                let idx = n - 1;
+                let pl = param_len[idx];
+                if pl >= 0 {
+                    let pv = param_buf[param_off[idx]..param_off[idx] + pl];
+                    if is_raw_literal(pv) {
+                        out.append(pv);
+                    } else {
+                        out.push('\'');
+                        for k in pv.len {
+                            if pv[k] == '\'' { out.push('\''); }
+                            out.push(pv[k]);
+                        }
+                        out.push('\'');
+                    }
+                }
+                i = j;
+                continue;
+            }
+        }
+        out.push(tmpl[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
 // Serves a single client session until disconnect ('X' or EOF).
+// Supports both Simple Query ('Q') and Extended Query ('P','B','D','E','S','C','H').
 fn serve_client(db: sql_exec::Database&, cfd: i32, conn_id: u32) {
     if !handle_startup(cfd, conn_id) {
         pal_net::tcp_close(cfd);
         return;
     }
+    var prepared_sql: u8[>..] = [];
+    var bound_sql: u8[>..] = [];
     var msg_hdr: u8[5] = [0; 5];
     while true {
         let hn = pal_net::tcp_read_exact(cfd, msg_hdr[0..5]);
@@ -189,24 +321,23 @@ fn serve_client(db: sql_exec::Database&, cfd: i32, conn_id: u32) {
             break; // Terminate
         }
         if tag == 'Q' {
-            // Strip trailing NUL byte.
             var qlen = body_len;
             while qlen > 0 && body[qlen - 1] == 0 { qlen = qlen - 1; }
             let query = body[0..qlen];
-            // Support semicolon-separated multi-statements cleanly.
             var start: i64 = 0;
             var in_quote = false;
             var i: i64 = 0;
+            var any_stmt = false;
             while i <= qlen {
                 let at_end = i == qlen;
                 if !at_end && body[i] == '\'' { in_quote = !in_quote; }
                 if at_end || (!in_quote && body[i] == ';') {
-                    // Trim whitespace
                     var lo = start;
                     var hi = i;
                     while lo < hi && (query[lo] == ' ' || query[lo] == '\t' || query[lo] == '\n' || query[lo] == '\r') { lo = lo + 1; }
                     while hi > lo && (query[hi - 1] == ' ' || query[hi - 1] == '\t' || query[hi - 1] == '\n' || query[hi - 1] == '\r') { hi = hi - 1; }
                     if hi > lo {
+                        any_stmt = true;
                         let res = sql_exec::execute_sql(db, query[lo..hi]);
                         if !send_result(cfd, res) {
                             pal_net::tcp_close(cfd);
@@ -217,14 +348,76 @@ fn serve_client(db: sql_exec::Database&, cfd: i32, conn_id: u32) {
                 }
                 i = i + 1;
             }
+            if !any_stmt { send_empty_query(cfd); }
             if !send_ready(cfd, db.tm.active) { break; }
+        } else if tag == 'P' {
+            // Parse: stmt_name\0 query\0 int16 num_param_types [int32 oids...]
+            let name_end = find_cstr_end(body, 0);
+            let q_start = name_end + 1;
+            let q_end = find_cstr_end(body, q_start);
+            prepared_sql.clear();
+            for k in q_start..q_end { prepared_sql.push(body[k]); }
+            if !send_parse_complete(cfd) { break; }
+        } else if tag == 'B' {
+            // Bind: portal\0 stmt\0 int16 fmt_count [fmt...] int16 param_count [len + bytes...]
+            var pos = find_cstr_end(body, 0) + 1; // skip portal
+            pos = find_cstr_end(body, pos) + 1;   // skip stmt name
+            if pos + 2 <= body_len {
+                let fmt_cnt = codec::get_u16be(body, pos) as i64;
+                pos = pos + 2 + fmt_cnt * 2;
+            }
+            var pcount: i64 = 0;
+            var poff: i64[>..] = [];
+            var plen: i64[>..] = [];
+            if pos + 2 <= body_len {
+                pcount = codec::get_u16be(body, pos);
+                pos = pos + 2;
+                for _ in pcount {
+                    if pos + 4 > body_len { break; }
+                    let l = codec::get_u32be(body, pos) as! i32;
+                    pos = pos + 4;
+                    poff.push(pos);
+                    if l < 0 {
+                        plen.push(-1);
+                    } else {
+                        plen.push(l);
+                        pos = pos + l;
+                    }
+                }
+            }
+            bound_sql = bind_params(prepared_sql[0..prepared_sql.len], body[0..body_len], poff[0..poff.len], plen[0..plen.len], pcount);
+            if !send_bind_complete(cfd) { break; }
+        } else if tag == 'D' {
+            // Describe: 'S' (statement) or 'P' (portal)
+            if body_len >= 1 && body[0] == 'S' {
+                let np = count_placeholders(prepared_sql[0..prepared_sql.len]);
+                if !send_param_desc(cfd, np as u16) { break; }
+                if !send_no_data(cfd) { break; }
+            } else {
+                if !send_no_data(cfd) { break; }
+            }
+        } else if tag == 'E' {
+            // Execute: portal\0 int32 max_rows
+            if bound_sql.len == 0 {
+                send_empty_query(cfd);
+            } else {
+                let res = sql_exec::execute_sql(db, bound_sql[0..bound_sql.len]);
+                if !send_result(cfd, res) {
+                    pal_net::tcp_close(cfd);
+                    return;
+                }
+            }
+        } else if tag == 'C' {
+            if !send_close_complete(cfd) { break; }
+        } else if tag == 'S' {
+            if !send_ready(cfd, db.tm.active) { break; }
+        } else if tag == 'H' {
+            // Flush: nothing buffered
         } else {
-            // Graceful error for extended protocol / unsupported message types.
-            send_error(cfd, "0A000", "LlamaDB supports Simple Query protocol ('Q') in current build");
+            send_error(cfd, "0A000", "unsupported PostgreSQL wire message");
             send_ready(cfd, db.tm.active);
         }
     }
-    // Flush dirty pages cleanly on client disconnect.
     buffer::flush_all(db.bp, db.dm);
     pal_net::tcp_close(cfd);
 }

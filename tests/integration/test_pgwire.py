@@ -214,6 +214,65 @@ def main():
         _, _, _, errs, r = pg_query(sock, "SELECT * FROM nonexistent_table;")
         check(len(errs) == 1 and "table not found" in errs[0] and r == "I", "ErrorResponse ('E') for missing table")
 
+        # Real atomic ROLLBACK test: INSERT + UPDATE + DELETE all reverted!
+        _, _, _, e_b, r_b = pg_query(sock, "BEGIN;")
+        _, _, _, e_i, _ = pg_query(sock, "INSERT INTO orders VALUES (99, 'TempUser', 9999, TRUE);")
+        _, _, _, e_u, _ = pg_query(sock, "UPDATE orders SET amount = 1 WHERE customer = 'Diana';")
+        _, _, _, e_d, _ = pg_query(sock, "DELETE FROM orders WHERE customer = 'Alice';")
+        _, _, tags_rb, e_rb, r_rb = pg_query(sock, "ROLLBACK;")
+        _, rb_cnt, _, _, _ = pg_query(sock, "SELECT COUNT(*) FROM orders;")
+        _, rb_diana, _, _, _ = pg_query(sock, "SELECT amount FROM orders WHERE customer = 'Diana';")
+        _, rb_alice, _, _, _ = pg_query(sock, "SELECT amount FROM orders WHERE customer = 'Alice';")
+        check(
+            not (e_b or e_i or e_u or e_d or e_rb)
+            and r_b == "T" and r_rb == "I"
+            and rb_cnt == [["4"]]
+            and rb_diana == [["400"]]
+            and rb_alice == [["100"]],
+            "atomic ROLLBACK reverts INSERT, UPDATE, and DELETE"
+        )
+
+        # Extended Query Protocol ('P' Parse, 'B' Bind with $1/$2, 'D' Describe, 'E' Execute, 'S' Sync)
+        def send_ext(tag, body):
+            sock.sendall(tag + struct.pack("!I", 4 + len(body)) + body)
+
+        # Parse: SELECT customer, amount FROM orders WHERE customer = $1
+        ext_sql = b"SELECT customer, amount FROM orders WHERE customer = $1"
+        send_ext(b"P", b"\x00" + ext_sql + b"\x00" + struct.pack("!H", 0))
+        # Describe statement
+        send_ext(b"D", b"S\x00")
+        # Bind $1 = 'Diana'
+        p1 = b"Diana"
+        send_ext(b"B", b"\x00\x00" + struct.pack("!HH", 0, 1) + struct.pack("!i", len(p1)) + p1)
+        # Execute
+        send_ext(b"E", b"\x00" + struct.pack("!I", 0))
+        # Sync
+        send_ext(b"S", b"")
+
+        got_parse = got_bind = got_param_desc = False
+        ext_rows = []
+        ext_ready = None
+        while True:
+            t = recv_exact(sock, 1)
+            l = struct.unpack("!I", recv_exact(sock, 4))[0]
+            b = recv_exact(sock, l - 4)
+            if t == b"1": got_parse = True
+            elif t == b"2": got_bind = True
+            elif t == b"t": got_param_desc = (struct.unpack("!H", b[:2])[0] == 1)
+            elif t == b"D":
+                cnt = struct.unpack("!H", b[:2])[0]
+                pos = 2; row = []
+                for _ in range(cnt):
+                    fl = struct.unpack("!i", b[pos:pos+4])[0]; pos += 4
+                    row.append(b[pos:pos+fl].decode()); pos += fl
+                ext_rows.append(row)
+            elif t == b"Z":
+                ext_ready = b.decode(); break
+        check(
+            got_parse and got_bind and got_param_desc and ext_rows == [["Diana", "400"]] and ext_ready == "I",
+            "Extended Query Protocol (Parse/Describe/Bind $1/Execute/Sync)"
+        )
+
         pg_close(sock)
     finally:
         proc.terminate()

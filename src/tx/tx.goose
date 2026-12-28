@@ -1,5 +1,24 @@
-// LlamaDB Transaction Manager (MVCC-ready TxID allocator + WAL lifecycle)
+// LlamaDB Transaction Manager (MVCC-ready TxID allocator + WAL + Undo Log)
+//
+// Tracks in-transaction mutations (INSERT / UPDATE / DELETE) in a LIFO undo
+// stack so ROLLBACK genuinely reverts heap tuples and B+Tree RID pointers.
 namespace tx;
+
+let UNDO_INSERT: u8 = 1;
+let UNDO_DELETE: u8 = 2;
+let UNDO_UPDATE: u8 = 3;
+
+let MAX_UNDO: i64 = 1024;
+
+struct UndoEntry {
+    kind: u8,
+    tbl_idx: i64,
+    row_id: i64,
+    new_page: u64,
+    new_slot: u64,
+    old_page: u64,
+    old_slot: u64,
+}
 
 struct TxManager {
     next_tx_id: u64,
@@ -8,6 +27,20 @@ struct TxManager {
     last_lsn: u64,
     committed_count: u64,
     aborted_count: u64,
+    undo: UndoEntry[1024],
+    undo_count: i64,
+}
+
+fn empty_undo() -> UndoEntry {
+    return UndoEntry {
+        kind: 0,
+        tbl_idx: -1,
+        row_id: 0,
+        new_page: 0,
+        new_slot: 0,
+        old_page: 0,
+        old_slot: 0,
+    };
 }
 
 fn create() -> TxManager {
@@ -18,6 +51,8 @@ fn create() -> TxManager {
         last_lsn: 0,
         committed_count: 0,
         aborted_count: 0,
+        undo: [empty_undo(); 1024],
+        undo_count: 0,
     };
 }
 
@@ -31,7 +66,16 @@ fn begin(tm: TxManager&, wm: wal::WalManager&) -> u64, bool {
     tm.active = true;
     tm.current_tx_id = tid;
     tm.last_lsn = lsn;
+    tm.undo_count = 0;
     return tid, true;
+}
+
+fn push_undo(tm: TxManager&, entry: UndoEntry) {
+    if !tm.active { return; }
+    if tm.undo_count < MAX_UNDO {
+        tm.undo[tm.undo_count] = entry;
+        tm.undo_count = tm.undo_count + 1;
+    }
 }
 
 fn log_op(tm: TxManager&, wm: wal::WalManager&, rec_type: u8, payload: const u8[:]) -> bool {
@@ -51,12 +95,12 @@ fn commit(tm: TxManager&, wm: wal::WalManager&) -> bool {
     tm.last_lsn = lsn;
     tm.active = false;
     tm.current_tx_id = 0;
+    tm.undo_count = 0;
     tm.committed_count = tm.committed_count + 1;
     return true;
 }
 
-fn rollback(tm: TxManager&, wm: wal::WalManager&) -> bool {
-    if !tm.active { return false; }
+fn finish_abort(tm: TxManager&, wm: wal::WalManager&) -> bool {
     let empty: u8[0] = [];
     let lsn, ok = wal::append(wm, tm.current_tx_id, tm.last_lsn, wal::REC_ABORT, empty[0..0]);
     if !ok { return false; }
@@ -64,6 +108,12 @@ fn rollback(tm: TxManager&, wm: wal::WalManager&) -> bool {
     tm.last_lsn = lsn;
     tm.active = false;
     tm.current_tx_id = 0;
+    tm.undo_count = 0;
     tm.aborted_count = tm.aborted_count + 1;
     return true;
+}
+
+fn rollback(tm: TxManager&, wm: wal::WalManager&) -> bool {
+    if !tm.active { return false; }
+    return finish_abort(tm, wm);
 }

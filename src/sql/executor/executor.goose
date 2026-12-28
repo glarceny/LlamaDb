@@ -226,7 +226,7 @@ fn insert_row_heap(db: Database&, tbl_idx: i64, tuple: const u8[:]) -> u64, u64,
     return new_pid, slot as u64, true;
 }
 
-fn mark_tuple_dead(db: Database&, rpage: u64, rslot: u64, xmax: u64) -> bool {
+fn set_tuple_alive(db: Database&, rpage: u64, rslot: u64, alive: u8, xmax: u64) -> bool {
     let f, ok = buffer::fetch_page(db.bp, db.dm, rpage);
     if !ok { return false; }
     let slot_off = page::HEADER_SIZE + (rslot as i64) * page::SLOT_SIZE;
@@ -237,11 +237,39 @@ fn mark_tuple_dead(db: Database&, rpage: u64, rslot: u64, xmax: u64) -> bool {
         return false;
     }
     var ps = buffer::frame_slice(db.bp, f);
-    ps[off] = 0;
+    ps[off] = alive;
     codec::put_u64le(ps, off + 9, xmax);
     page::seal_checksum(ps);
     buffer::unpin_page(db.bp, f, true);
     return true;
+}
+
+fn mark_tuple_dead(db: Database&, rpage: u64, rslot: u64, xmax: u64) -> bool {
+    return set_tuple_alive(db, rpage, rslot, 0, xmax);
+}
+
+fn apply_undo_stack(db: Database&) -> i64 {
+    var undone: i64 = 0;
+    var i = db.tm.undo_count - 1;
+    while i >= 0 {
+        let u = db.tm.undo[i];
+        if u.kind == tx::UNDO_INSERT {
+            set_tuple_alive(db, u.new_page, u.new_slot, 0, db.tm.current_tx_id);
+            undone = undone + 1;
+        } else if u.kind == tx::UNDO_DELETE {
+            set_tuple_alive(db, u.old_page, u.old_slot, 1, 0);
+            undone = undone + 1;
+        } else if u.kind == tx::UNDO_UPDATE {
+            set_tuple_alive(db, u.new_page, u.new_slot, 0, db.tm.current_tx_id);
+            set_tuple_alive(db, u.old_page, u.old_slot, 1, 0);
+            if u.tbl_idx >= 0 && u.tbl_idx < db.cat.table_count {
+                btree::insert(db.bp, db.dm, db.cat.tables[u.tbl_idx].index_root_page, u.row_id, u.old_page, u.old_slot);
+            }
+            undone = undone + 1;
+        }
+        i = i - 1;
+    }
+    return undone;
 }
 
 fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
@@ -259,8 +287,14 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         return ok_msg("COMMIT", 0);
     }
     if st.kind == sql_ast::STMT_ROLLBACK {
-        if !tx::rollback(db.tm, db.wm) { return err_msg("no active transaction"); }
-        return ok_msg("ROLLBACK", 0);
+        if !db.tm.active { return err_msg("no active transaction"); }
+        let undone = apply_undo_stack(db);
+        if !tx::finish_abort(db.tm, db.wm) { return err_msg("WAL abort write failed"); }
+        catalog::save(db.cat, db.bp, db.dm);
+        buffer::flush_all(db.bp, db.dm);
+        var msg: u8[>..] = [];
+        format(msg, "ROLLBACK (reverted ", undone, " op(s))");
+        return ok_msg(msg, undone);
     }
     if st.kind == sql_ast::STMT_SET {
         return ok_msg("SET", 0);
@@ -355,6 +389,15 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         if !hok { return err_msg("failed to insert row into heap page"); }
         let bok = btree::insert(db.bp, db.dm, db.cat.tables[ti].index_root_page, rid, rpage, rslot);
         if !bok { return err_msg("failed to update B+Tree index"); }
+        tx::push_undo(db.tm, tx::UndoEntry {
+            kind: tx::UNDO_INSERT,
+            tbl_idx: ti,
+            row_id: rid,
+            new_page: rpage,
+            new_slot: rslot,
+            old_page: 0,
+            old_slot: 0,
+        });
         tx::log_op(db.tm, db.wm, wal::REC_INSERT, tup[0..tup.len]);
         catalog::save(db.cat, db.bp, db.dm);
         return ok_msg("INSERT 1", 1);
@@ -559,6 +602,15 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             buffer::unpin_page(db.bp, f, false);
             if should_del {
                 if mark_tuple_dead(db, pages[i], slots[i], xmax) {
+                    tx::push_undo(db.tm, tx::UndoEntry {
+                        kind: tx::UNDO_DELETE,
+                        tbl_idx: ti,
+                        row_id: keys[i],
+                        new_page: 0,
+                        new_slot: 0,
+                        old_page: pages[i],
+                        old_slot: slots[i],
+                    });
                     var del_pl: u8[8] = [0; 8];
                     codec::put_u64le(del_pl[0..8], 0, keys[i] as! u64);
                     tx::log_op(db.tm, db.wm, wal::REC_DELETE, del_pl[0..8]);
@@ -608,6 +660,15 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
                 let npage, nslot, hok = insert_row_heap(db, ti, tup[0..tup.len]);
                 if hok {
                     btree::insert(db.bp, db.dm, db.cat.tables[ti].index_root_page, keys[i], npage, nslot);
+                    tx::push_undo(db.tm, tx::UndoEntry {
+                        kind: tx::UNDO_UPDATE,
+                        tbl_idx: ti,
+                        row_id: keys[i],
+                        new_page: npage,
+                        new_slot: nslot,
+                        old_page: pages[i],
+                        old_slot: slots[i],
+                    });
                     tx::log_op(db.tm, db.wm, wal::REC_UPDATE, tup[0..tup.len]);
                     updated = updated + 1;
                 }
