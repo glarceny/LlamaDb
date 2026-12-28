@@ -277,6 +277,7 @@ fn handle_scram_sha256(cfd: i32, expected_password: const u8[:]) -> bool {
 
     let mech_end = find_cstr_end(b1, 0);
     if !catalog::str_eq(b1[0..mech_end], "SCRAM-SHA-256") {
+        pal_net::sleep_ms(250);
         send_error(cfd, "28000", "unsupported SASL mechanism");
         return false;
     }
@@ -289,6 +290,7 @@ fn handle_scram_sha256(cfd: i32, expected_password: const u8[:]) -> bool {
 
     // Validate RFC 5802 GS2 header: must start with "n,," or "y,,".
     if client_first.len < 5 || !((client_first[0] == 'n' || client_first[0] == 'y') && client_first[1] == ',' && client_first[2] == ',') {
+        pal_net::sleep_ms(250);
         send_error(cfd, "28P01", "unsupported SCRAM GS2 header");
         return false;
     }
@@ -332,6 +334,7 @@ fn handle_scram_sha256(cfd: i32, expected_password: const u8[:]) -> bool {
     // Verify nonce matches to prevent replay.
     let r_got, rok = scram_get_attr(cf2[0..l2], 'r');
     if !rok || !const_time_eq(r_got[0..r_got.len], combined_nonce[0..combined_nonce.len]) {
+        pal_net::sleep_ms(250);
         send_error(cfd, "28P01", "SCRAM nonce mismatch");
         return false;
     }
@@ -350,11 +353,13 @@ fn handle_scram_sha256(cfd: i32, expected_password: const u8[:]) -> bool {
     let client_final_wo_proof = cf2[0..p_pos];
     let proof_b64 = cf2[p_pos + 3..l2];
     if proof_b64.len != 44 {
+        pal_net::sleep_ms(250);
         send_error(cfd, "28P01", "invalid SCRAM proof length");
         return false;
     }
     var client_proof: u8[32] = [0; 32];
     if pal_crypto::base64_decode(proof_b64, client_proof[0..32]) != 32 {
+        pal_net::sleep_ms(250);
         send_error(cfd, "28P01", "invalid SCRAM proof encoding");
         return false;
     }
@@ -897,7 +902,15 @@ fn handle_one_message(db: sql_exec::Database&, cs: ClientState&, tx_owner_fd: i3
             if at_end || (!in_quote && !in_comment && body[i] == ';') {
                 var lo = start;
                 var hi = i;
-                while lo < hi && (query[lo] == ' ' || query[lo] == '\t' || query[lo] == '\n' || query[lo] == '\r') { lo = lo + 1; }
+                while lo < hi {
+                    while lo < hi && (query[lo] == ' ' || query[lo] == '\t' || query[lo] == '\n' || query[lo] == '\r') { lo = lo + 1; }
+                    if lo + 1 < hi && query[lo] == '-' && query[lo + 1] == '-' {
+                        lo = lo + 2;
+                        while lo < hi && query[lo] != '\n' { lo = lo + 1; }
+                        continue;
+                    }
+                    break;
+                }
                 while hi > lo && (query[hi - 1] == ' ' || query[hi - 1] == '\t' || query[hi - 1] == '\n' || query[hi - 1] == '\r') { hi = hi - 1; }
                 if hi > lo {
                     any_stmt = true;

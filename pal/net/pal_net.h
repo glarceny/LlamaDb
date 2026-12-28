@@ -296,11 +296,12 @@ static int32_t pal_tcp_accept(int32_t listen_fd) {
         }
         int nodelay = 1;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-        /* Guard against slowloris / partial-frame DoS stalling the event loop. */
+        /* Guard against slowloris / stalled-reader DoS freezing the event loop. */
         struct timeval tv;
         tv.tv_sec = 5;
         tv.tv_usec = 0;
         setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         return (int32_t)cfd;
     }
 }
@@ -310,7 +311,8 @@ static int64_t pal_tcp_read(int32_t fd, sl_u8 buf) {
     if (fd < 0 || buf.len <= 0) return -1;
 #ifdef LLAMADB_ENABLE_TLS
     if (fd < 1024 && g_ssl_table[fd]) {
-        int n = SSL_read(g_ssl_table[fd], buf.data, (int)buf.len);
+        int chunk = (buf.len > 65536) ? 65536 : (int)buf.len;
+        int n = SSL_read(g_ssl_table[fd], buf.data, chunk);
         return (n > 0) ? (int64_t)n : (n == 0 ? 0 : -1);
     }
 #endif
@@ -331,7 +333,9 @@ static int64_t pal_tcp_read_exact(int32_t fd, sl_u8 buf) {
 #ifdef LLAMADB_ENABLE_TLS
     if (fd < 1024 && g_ssl_table[fd]) {
         while (total < buf.len) {
-            int n = SSL_read(g_ssl_table[fd], buf.data + total, (int)(buf.len - total));
+            int64_t rem = buf.len - total;
+            int chunk = (rem > 65536) ? 65536 : (int)rem;
+            int n = SSL_read(g_ssl_table[fd], buf.data + total, chunk);
             if (n <= 0) return (n == 0) ? 0 : -1;
             total += (int64_t)n;
         }
@@ -357,7 +361,9 @@ static int64_t pal_tcp_write_all(int32_t fd, sl_u8 buf) {
 #ifdef LLAMADB_ENABLE_TLS
     if (fd < 1024 && g_ssl_table[fd]) {
         while (total < buf.len) {
-            int n = SSL_write(g_ssl_table[fd], buf.data + total, (int)(buf.len - total));
+            int64_t rem = buf.len - total;
+            int chunk = (rem > 65536) ? 65536 : (int)rem;
+            int n = SSL_write(g_ssl_table[fd], buf.data + total, chunk);
             if (n <= 0) return -1;
             total += (int64_t)n;
         }

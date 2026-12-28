@@ -4,6 +4,11 @@ All notable changes to **LlamaDB** are documented in this file.
 
 ## [Unreleased] (on top of v0.1.3.0)
 ### Security
+- **Socket & TLS hardening (`pal/net/pal_net.h`, `pgwire.goose`):**
+  - Added `SO_SNDTIMEO` (5s) on accepted client sockets to prevent stalled readers from blocking the event loop.
+  - Capped per-call OpenSSL `SSL_read`/`SSL_write` chunks to `65536` bytes to prevent `int` length truncation on large payloads.
+  - Unified `250 ms` brute-force backoff across all `handle_scram_sha256()` failure paths (GS2 header, unsupported mechanism, nonce mismatch, proof length/base64).
+  - Added defensive protocol & parser robustness suite `tests/integration/test_security_fuzz.py` (`make test-fuzz`).
 - **SCRAM-SHA-256 verifier storage (`"ROL2"` catalog):** Replaced plaintext role passwords in `RoleDef` with RFC 5802/7677 salted verifiers (`salt[16]`, `stored_key[32]`, `server_key[32]`, `iters: 4096`) and added `handle_scram_sha256_verifier()` in `pgwire.goose` — zero plaintext role passwords stored on disk or in catalog memory.
 - **Unknown-username privilege escalation fix:** When RBAC roles exist, `handle_startup()` now rejects unknown usernames (`28000 role does not exist`) instead of falling back to bootstrap superuser.
 - **Empty role password rejected:** `CREATE ROLE` / `ALTER ROLE` now reject empty passwords (`PASSWORD ''`).
@@ -12,6 +17,7 @@ All notable changes to **LlamaDB** are documented in this file.
 - Expanded `tests/integration/test_rbac.py` to verify zero plaintext passwords on disk, unknown user rejection, empty password rejection, comment bypass blocking, and symlink refusal.
 
 ### Fixed
+- **Comment-only Simple Query handling (`pgwire.goose`):** Leading `-- ...\n` comments are now trimmed when splitting `'Q'` messages so comment-only queries return `EmptyQueryResponse ('I')` instead of `42601 unknown SQL statement`.
 - **Crash-recovery TxID monotonicity & uncommitted dirty-page scrub:**
   - `wal::open()` now tracks `max_tx_id` and records up to 64 crashed uncommitted `tx_id`s (`REC_BEGIN` without `REC_COMMIT`/`REC_ABORT`).
   - `executor::open_db()` advances `tm.next_tx_id = wm.max_tx_id + 1` (preventing post-restart `tx_id` reuse/collision) and runs `recover_uncommitted_txs()` to mark uncommitted `INSERT`s dead, revive uncommitted `DELETE`/`UPDATE` targets, and append `REC_ABORT` records to `.wal`.
