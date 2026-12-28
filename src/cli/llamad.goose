@@ -44,6 +44,7 @@ fn main() {
     let db_path = argv[1];
     var port: i32 = 5432;
     var bind_all: i32 = 0;
+    var insecure_trust: bool = false;
     var unix_path: u8[>..] = [];
     var password: u8[>..] = [];
     // Prefer LLAMADB_PASSWORD env var so secrets never appear in `ps aux`.
@@ -52,6 +53,8 @@ fn main() {
     while ai < argv.len {
         if catalog::str_eq(argv[ai], "--bind-all") {
             bind_all = 1;
+        } else if catalog::str_eq(argv[ai], "--insecure-trust") {
+            insecure_trust = true;
         } else if catalog::str_eq(argv[ai], "--unix") && ai + 1 < argv.len {
             ai = ai + 1;
             unix_path.clear();
@@ -67,6 +70,13 @@ fn main() {
             port = p;
         }
         ai = ai + 1;
+    }
+
+    // Fail-closed security default: refuse exposing unauthenticated trust auth on 0.0.0.0.
+    if bind_all != 0 && unix_path.len == 0 && password.len == 0 && !insecure_trust {
+        print("ERROR: refusing --bind-all without authentication.");
+        print("Set LLAMADB_PASSWORD env var for SCRAM-SHA-256 auth, or pass --insecure-trust explicitly.");
+        abort("insecure network configuration rejected");
     }
 
     var db, ok = sql_exec::open_db(db_path);

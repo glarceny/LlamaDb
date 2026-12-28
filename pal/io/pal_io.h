@@ -39,7 +39,8 @@ static int32_t pal_file_open(sl_u8 path, int32_t create) {
     char *cpath = llamadb_cstr_from_slice(path, sbuf, sizeof(sbuf));
     if (!cpath) return -1;
     int flags = O_RDWR | (create ? O_CREAT : 0);
-    int fd = open(cpath, flags, 0644);
+    /* Owner-only permissions (0600) to protect database and WAL files on shared hosts. */
+    int fd = open(cpath, flags, 0600);
     llamadb_cstr_free(cpath, sbuf);
     return (int32_t)fd;
 }

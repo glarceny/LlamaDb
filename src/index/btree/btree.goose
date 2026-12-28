@@ -73,18 +73,18 @@ fn create_tree(bp: buffer::BufferPool&, dm: disk::DiskManager&) -> u64, bool {
     return pid, true;
 }
 
-// Finds child page to descend into for `key` inside an internal node.
+// Finds child page to descend into for `key` inside an internal node using binary search.
 fn pick_child(buf: const u8[:], key: i64) -> u64 {
     let n = get_count(buf);
-    var child = get_link(buf);
-    for i in n {
-        if key >= int_key(buf, i) {
-            child = int_child(buf, i);
-        } else {
-            break;
-        }
+    var lo: i64 = 0;
+    var hi: i64 = n;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if int_key(buf, mid) <= key { lo = mid + 1; }
+        else { hi = mid; }
     }
-    return child;
+    if lo == 0 { return get_link(buf); }
+    return int_child(buf, lo - 1);
 }
 
 // Point lookup: returns (rid_page, rid_slot, found).
@@ -189,10 +189,19 @@ recursive fn insert_recursive(
 
     if is_leaf(buffer::frame_slice(bp, f)) {
         let n = get_count(buffer::frame_slice(bp, f));
-        // Update in place if key already exists.
+        // O(1) append fast path for sequential keys; otherwise binary search.
         var pos: i64 = 0;
-        while pos < n && leaf_key(buffer::frame_slice(bp, f), pos) < key {
-            pos = pos + 1;
+        if n > 0 && leaf_key(buffer::frame_slice(bp, f), n - 1) < key {
+            pos = n;
+        } else {
+            var lo: i64 = 0;
+            var hi: i64 = n;
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if leaf_key(buffer::frame_slice(bp, f), mid) < key { lo = mid + 1; }
+                else { hi = mid; }
+            }
+            pos = lo;
         }
         if pos < n && leaf_key(buffer::frame_slice(bp, f), pos) == key {
             set_leaf_entry(buffer::frame_slice(bp, f), pos, key, rpage, rslot);
@@ -278,10 +287,14 @@ recursive fn insert_recursive(
     let f2, ok2 = buffer::fetch_page(bp, dm, pid);
     if !ok2 { return sr, false; }
     let n = get_count(buffer::frame_slice(bp, f2));
-    var pos: i64 = 0;
-    while pos < n && int_key(buffer::frame_slice(bp, f2), pos) < csr.sep_key {
-        pos = pos + 1;
+    var lo: i64 = 0;
+    var hi: i64 = n;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if int_key(buffer::frame_slice(bp, f2), mid) < csr.sep_key { lo = mid + 1; }
+        else { hi = mid; }
     }
+    let pos = lo;
     if n < MAX_KEYS {
         var i = n;
         while i > pos {

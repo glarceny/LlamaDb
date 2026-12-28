@@ -14,6 +14,8 @@ struct FrameMeta {
 
 struct BufferPool {
     meta: FrameMeta[64],
+    // Direct-mapped O(1) page_id -> frame_idx hint cache (verified against meta).
+    page_map: i32[128],
     // Flat contiguous byte slab: MAX_FRAMES * PAGE_SIZE (512 KB)
     data: u8[524288],
     clock_hand: i64,
@@ -22,10 +24,15 @@ struct BufferPool {
 fn create() -> BufferPool {
     var bp = BufferPool {
         meta: [FrameMeta { page_id: 0, pin_count: 0, dirty: false, ref_bit: false, valid: false }; 64],
+        page_map: [-1; 128],
         data: [0; 524288],
         clock_hand: 0,
     };
     return bp;
+}
+
+fn map_slot(page_id: u64) -> i64 {
+    return ((page_id ^ (page_id >> 4)) & 127) as i64;
 }
 
 fn frame_slice(bp: BufferPool&, frame_idx: i64) -> u8[:] {
@@ -34,8 +41,14 @@ fn frame_slice(bp: BufferPool&, frame_idx: i64) -> u8[:] {
 }
 
 fn find_frame(bp: BufferPool&, page_id: u64) -> i64 {
+    let h = map_slot(page_id);
+    let hint = bp.page_map[h] as i64;
+    if hint >= 0 && hint < MAX_FRAMES && bp.meta[hint].valid && bp.meta[hint].page_id == page_id {
+        return hint;
+    }
     for i in MAX_FRAMES {
         if bp.meta[i].valid && bp.meta[i].page_id == page_id {
+            bp.page_map[h] = i as i32;
             return i;
         }
     }
@@ -104,6 +117,7 @@ fn fetch_page(bp: BufferPool&, dm: disk::DiskManager&, page_id: u64) -> i64, boo
         ref_bit: true,
         valid: true,
     };
+    bp.page_map[map_slot(page_id)] = victim as i32;
     return victim, true;
 }
 
@@ -123,6 +137,7 @@ fn new_page(bp: BufferPool&, dm: disk::DiskManager&, page_type: u16) -> i64, u64
         ref_bit: true,
         valid: true,
     };
+    bp.page_map[map_slot(pid)] = victim as i32;
     return victim, pid, true;
 }
 

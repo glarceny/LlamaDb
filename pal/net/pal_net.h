@@ -16,11 +16,12 @@
 #include <string.h>
 #include <sys/random.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
-/* Opens a Unix Domain Socket listener (bypasses TCP/IP stack for local clients). */
+/* Opens a Unix Domain Socket listener (owner-only 0600, bypasses TCP/IP stack). */
 static int32_t pal_unix_listen(sl_u8 path) {
     if (path.len <= 0 || path.len >= (int64_t)sizeof(((struct sockaddr_un *)0)->sun_path)) {
         return -1;
@@ -32,11 +33,17 @@ static int32_t pal_unix_listen(sl_u8 path) {
     addr.sun_family = AF_UNIX;
     memcpy(addr.sun_path, path.data, (size_t)path.len);
     unlink(addr.sun_path);
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+    /* Restrict socket creation atomically to owner-only (0600) with zero race window. */
+    mode_t old_mask = umask(0177);
+    int brc = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+    umask(old_mask);
+    if (brc != 0) {
         close(fd);
         return -1;
     }
+    chmod(addr.sun_path, 0600);
     if (listen(fd, 32) != 0) {
+        unlink(addr.sun_path);
         close(fd);
         return -1;
     }

@@ -1144,7 +1144,7 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
                         let raw, tok = page::get_tuple(buffer::frame_slice(db.bp, f), rs as i64);
                         if tok {
                             let row, dok = decode_tuple(raw, db.cat.tables[ti]);
-                            if dok && match_where_schema(row, sch, st.where_clause) {
+                            if dok && row.values[pci].kind == sql_ast::VAL_INT && row.values[pci].int_val == p0.val.int_val {
                                 combined.push(row);
                                 used_pk_fast_path = true;
                             }

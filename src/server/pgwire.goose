@@ -283,17 +283,12 @@ fn handle_scram_sha256(cfd: i32, expected_password: const u8[:]) -> bool {
     if cf_len <= 0 || cf_start + cf_len > l1 { return false; }
     let client_first = b1[cf_start..cf_start + cf_len];
 
-    // Skip GS2 header (everything up to and including the second ',')
-    var commas: i64 = 0;
-    var bare_start: i64 = 0;
-    for i in client_first.len {
-        if client_first[i] == ',' {
-            commas = commas + 1;
-            if commas == 2 { bare_start = i + 1; break; }
-        }
+    // Validate RFC 5802 GS2 header: must start with "n,," or "y,,".
+    if client_first.len < 5 || !((client_first[0] == 'n' || client_first[0] == 'y') && client_first[1] == ',' && client_first[2] == ',') {
+        send_error(cfd, "28P01", "unsupported SCRAM GS2 header");
+        return false;
     }
-    if commas < 2 || bare_start >= client_first.len { return false; }
-    let client_first_bare = client_first[bare_start..client_first.len];
+    let client_first_bare = client_first[3..client_first.len];
     let cnonce, cnok = scram_get_attr(client_first_bare, 'r');
     if !cnok || cnonce.len == 0 { return false; }
 
@@ -427,7 +422,10 @@ fn handle_startup(cfd: i32, conn_id: u32, expected_password: const u8[:]) -> boo
         if !send_param_status(cfd, "server_version", "16.0 (LlamaDB 0.1.0.0)") { return false; }
         if !send_param_status(cfd, "client_encoding", "UTF8") { return false; }
         if !send_param_status(cfd, "standard_conforming_strings", "on") { return false; }
-        if !send_backend_key(cfd, conn_id, 424242) { return false; }
+        var sec_buf: u8[4] = [0; 4];
+        if pal_net::random_bytes(sec_buf[0..4]) != 4 { return false; }
+        let cancel_secret = codec::get_u32be(sec_buf[0..4], 0);
+        if !send_backend_key(cfd, conn_id, cancel_secret) { return false; }
         return send_ready(cfd, false);
     }
     return false;
@@ -610,6 +608,13 @@ fn handle_one_message(db: sql_exec::Database&, cs: ClientState&, tx_owner_fd: i3
         return false; // Terminate
     }
     if tag == 'Q' {
+        if db.tm.active && tx_owner_fd >= 0 && tx_owner_fd != cfd {
+            var out_busy: u8[>..] = [];
+            append_error(out_busy, "25001", "another client holds the active transaction");
+            var zb: u8[1] = ['T'];
+            append_msg(out_busy, 'Z', zb[0..1]);
+            return pal_net::tcp_write_all(cfd, out_busy[0..out_busy.len]) == out_busy.len;
+        }
         var qlen = body_len;
         while qlen > 0 && body[qlen - 1] == 0 { qlen = qlen - 1; }
         let query = body[0..qlen];
@@ -662,11 +667,17 @@ fn handle_one_message(db: sql_exec::Database&, cs: ClientState&, tx_owner_fd: i3
     } else if tag == 'P' {
         let name_end = find_cstr_end(body, 0);
         let q_start = name_end + 1;
+        if q_start >= body_len { return send_error(cfd, "08P01", "malformed Parse message"); }
         let q_end = find_cstr_end(body, q_start);
+        if q_end - q_start > 1024 {
+            cs.prepared_len = 0;
+            return send_error(cfd, "54000", "prepared statement exceeds 1024 byte limit");
+        }
         cs.prepared_len = catalog::copy_name(cs.prepared_sql[0..1024], body[q_start..q_end]);
         return send_parse_complete(cfd);
     } else if tag == 'B' {
         var pos = find_cstr_end(body, 0) + 1;
+        if pos >= body_len { return send_error(cfd, "08P01", "malformed Bind message"); }
         pos = find_cstr_end(body, pos) + 1;
         if pos + 2 <= body_len {
             let fmt_cnt = codec::get_u16be(body, pos);
@@ -679,15 +690,29 @@ fn handle_one_message(db: sql_exec::Database&, cs: ClientState&, tx_owner_fd: i3
             pcount = codec::get_u16be(body, pos);
             pos = pos + 2;
             for _ in pcount {
-                if pos + 4 > body_len { break; }
+                if pos + 4 > body_len {
+                    return send_error(cfd, "08P01", "truncated Bind parameter length");
+                }
                 let l = codec::get_u32be(body, pos) as! i32;
                 pos = pos + 4;
-                poff.push(pos);
-                if l < 0 { plen.push(-1); }
-                else { plen.push(l); pos = pos + l; }
+                if l < 0 {
+                    poff.push(pos);
+                    plen.push(-1);
+                } else {
+                    if l > body_len - pos {
+                        return send_error(cfd, "08P01", "Bind parameter length exceeds packet body");
+                    }
+                    poff.push(pos);
+                    plen.push(l);
+                    pos = pos + l;
+                }
             }
         }
         let bvec = bind_params(cs.prepared_sql[0..cs.prepared_len], body[0..body_len], poff[0..poff.len], plen[0..plen.len], pcount);
+        if bvec.len > 2048 {
+            cs.bound_len = 0;
+            return send_error(cfd, "54000", "bound statement exceeds 2048 byte limit");
+        }
         cs.bound_len = catalog::copy_name(cs.bound_sql[0..2048], bvec[0..bvec.len]);
         return send_bind_complete(cfd);
     } else if tag == 'D' {
@@ -698,6 +723,9 @@ fn handle_one_message(db: sql_exec::Database&, cs: ClientState&, tx_owner_fd: i3
         }
         return send_no_data(cfd);
     } else if tag == 'E' {
+        if db.tm.active && tx_owner_fd >= 0 && tx_owner_fd != cfd {
+            return send_error(cfd, "25001", "another client holds the active transaction");
+        }
         if cs.bound_len == 0 {
             return send_empty_query(cfd);
         }
