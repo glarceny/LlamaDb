@@ -980,8 +980,9 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             old_slot: 0,
         });
         tx::log_op(db.tm, db.wm, wal::REC_INSERT, tup[0..tup.len]);
-        catalog::save(db.cat, db.bp, db.dm);
+        // Inside an active transaction, COMMIT persists catalog + flushes all pages once.
         if !db.tm.active {
+            catalog::save(db.cat, db.bp, db.dm);
             buffer::flush_all(db.bp, db.dm);
             wal::sync(db.wm);
         }

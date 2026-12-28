@@ -689,18 +689,24 @@ fn cleanup_client(db: sql_exec::Database&, cfd: i32, tx_owner_fd: i32&) {
     pal_net::tcp_close(cfd);
 }
 
-// Single-threaded poll()-multiplexed server: keeps up to 32 concurrent client
-// sessions isolated with zero cross-client query interference and zero data races.
+// Single-threaded true multi-fd poll()-multiplexed server: wakes immediately
+// when ANY socket (listener or any of up to 32 clients) becomes readable.
 fn serve_forever(db: sql_exec::Database&, listen_fd: i32, expected_password: const u8[:]) {
     var clients: ClientState[32] = [empty_client(); 32];
     var client_count: i64 = 0;
     var conn_id: u32 = 1;
     var tx_owner_fd: i32 = -1;
+    var fd_bytes: u8[128] = [0; 128];
+    var ready_mask: u8[33] = [0; 33];
 
     while true {
-        // 1. Check for new incoming connections (non-blocking poll).
-        let lready = pal_net::fd_poll_read(listen_fd, if client_count == 0 { 50 } else { 2 });
-        if lready > 0 && client_count < MAX_CLIENTS {
+        for i in client_count {
+            codec::put_u32le(fd_bytes[0..128], i * 4, clients[i].cfd as! u32);
+        }
+        let nready = pal_net::poll_all(listen_fd, fd_bytes[0..128], client_count as i32, ready_mask[0..33], 250);
+        if nready <= 0 { continue; }
+
+        if ready_mask[0] != 0 && client_count < MAX_CLIENTS {
             let cfd = pal_net::tcp_accept(listen_fd);
             if cfd >= 0 {
                 if handle_startup(cfd, conn_id, expected_password) {
@@ -715,27 +721,31 @@ fn serve_forever(db: sql_exec::Database&, listen_fd: i32, expected_password: con
                 }
             }
         }
-        // 2. Service any readable client sockets without blocking idle ones.
         var idx: i64 = 0;
-        while idx < client_count {
-            let cfd = clients[idx].cfd;
-            let rdy = pal_net::fd_poll_read(cfd, 0);
-            if rdy > 0 {
+        var orig_count = client_count;
+        while idx < client_count && idx < orig_count {
+            let rflag = ready_mask[1 + idx];
+            if rflag == 1 {
+                let cfd = clients[idx].cfd;
                 let keep = handle_one_message(db, clients[idx], tx_owner_fd);
                 if !keep {
                     cleanup_client(db, cfd, tx_owner_fd);
                     let last = client_count - 1;
                     clients[idx] = clients[last];
                     clients[last] = empty_client();
+                    ready_mask[1 + idx] = ready_mask[1 + last];
                     client_count = last;
+                    orig_count = orig_count - 1;
                     continue;
                 }
-            } else if rdy < 0 {
-                cleanup_client(db, cfd, tx_owner_fd);
+            } else if rflag == 2 {
+                cleanup_client(db, clients[idx].cfd, tx_owner_fd);
                 let last = client_count - 1;
                 clients[idx] = clients[last];
                 clients[last] = empty_client();
+                ready_mask[1 + idx] = ready_mask[1 + last];
                 client_count = last;
+                orig_count = orig_count - 1;
                 continue;
             }
             idx = idx + 1;

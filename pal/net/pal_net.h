@@ -49,6 +49,45 @@ static int32_t pal_fd_poll_read(int32_t fd, int32_t timeout_ms) {
     }
 }
 
+/*
+ * Single poll() over listen_fd + up to 32 client fds.
+ * Wakes immediately (microseconds) when ANY socket is readable.
+ * Returns number of ready descriptors (or -1 on error).
+ * Sets ready_mask[0] = 1 if listen_fd is readable; ready_mask[1+i] = 1 (readable) / -1 (err).
+ */
+static int32_t pal_poll_all(int32_t listen_fd, sl_u8 fds_bytes, int32_t client_count, sl_u8 ready_mask, int32_t timeout_ms) {
+    if (client_count < 0 || client_count > 32 || fds_bytes.len < client_count * 4 || ready_mask.len < client_count + 1) {
+        return -1;
+    }
+    struct pollfd pfds[33];
+    pfds[0].fd = listen_fd;
+    pfds[0].events = POLLIN;
+    pfds[0].revents = 0;
+    for (int32_t i = 0; i < client_count; i++) {
+        int32_t cfd = 0;
+        memcpy(&cfd, fds_bytes.data + i * 4, 4);
+        pfds[1 + i].fd = cfd;
+        pfds[1 + i].events = POLLIN;
+        pfds[1 + i].revents = 0;
+    }
+    memset(ready_mask.data, 0, (size_t)(client_count + 1));
+    for (;;) {
+        int rc = poll(pfds, (nfds_t)(1 + client_count), timeout_ms);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (rc == 0) return 0;
+        if (pfds[0].revents & (POLLIN | POLLERR)) ready_mask.data[0] = 1;
+        for (int32_t i = 0; i < client_count; i++) {
+            short re = pfds[1 + i].revents;
+            if (re & (POLLIN | POLLHUP)) ready_mask.data[1 + i] = 1;
+            else if (re & (POLLERR | POLLNVAL)) ready_mask.data[1 + i] = 2;
+        }
+        return (int32_t)rc;
+    }
+}
+
 /* Minimal RFC 1321 MD5 for PostgreSQL Wire Protocol v3 AuthenticationMD5Password. */
 static void llamadb_md5_raw(const uint8_t *msg, size_t len, uint8_t out[16]) {
     static const uint32_t k[64] = {
