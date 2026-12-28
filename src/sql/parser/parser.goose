@@ -137,6 +137,39 @@ fn parse_where(p: Parser&, toks: const sql_lexer::Token[:], st: sql_ast::Stateme
             let val, vok = parse_value(p, toks);
             if !vok { return false; }
             pred.val = val;
+        } else if eat_kw(p, toks, "BETWEEN") {
+            pred.op = sql_ast::OP_BETWEEN;
+            let lo_v, lok = parse_value(p, toks);
+            if !lok { return false; }
+            if !expect_kw(p, toks, "AND", "expected AND in BETWEEN clause") { return false; }
+            let hi_v, hok = parse_value(p, toks);
+            if !hok { return false; }
+            pred.val = lo_v;
+            pred.val_hi = hi_v;
+        } else if eat_kw(p, toks, "IN") || (is_kw(p, toks, "NOT") && peek(p, toks, 1).kind == sql_lexer::TOK_IDENT && catalog::str_eq_ci(peek(p, toks, 1).text[0..peek(p, toks, 1).text_len], "IN")) {
+            if eat_kw(p, toks, "NOT") {
+                eat_kw(p, toks, "IN");
+                pred.op = sql_ast::OP_NOT_IN;
+            } else {
+                pred.op = sql_ast::OP_IN;
+            }
+            if cur(p, toks).kind != sql_lexer::TOK_LPAREN {
+                return fail(p, "expected '(' after IN");
+            }
+            advance(p, toks);
+            while cur(p, toks).kind != sql_lexer::TOK_RPAREN && cur(p, toks).kind != sql_lexer::TOK_EOF {
+                if pred.list_count >= 8 { return fail(p, "too many items in IN list (max 8)"); }
+                let lv, vok = parse_value(p, toks);
+                if !vok { return false; }
+                pred.list_vals[pred.list_count] = lv;
+                pred.list_count = pred.list_count + 1;
+                if cur(p, toks).kind == sql_lexer::TOK_COMMA { advance(p, toks); }
+                else { break; }
+            }
+            if cur(p, toks).kind != sql_lexer::TOK_RPAREN {
+                return fail(p, "expected ')' after IN list");
+            }
+            advance(p, toks);
         } else {
             let op_t = cur(p, toks);
             var op: u8 = 0;
@@ -366,6 +399,9 @@ fn is_agg_call(p: Parser&, toks: const sql_lexer::Token[:]) -> bool {
 fn parse_select(p: Parser&, toks: const sql_lexer::Token[:]) -> sql_ast::Statement, bool {
     var st = sql_ast::empty_stmt();
     st.kind = sql_ast::STMT_SELECT;
+    if eat_kw(p, toks, "DISTINCT") {
+        st.select_distinct = true;
+    }
     if is_kw(p, toks, "VERSION") {
         advance(p, toks);
         if cur(p, toks).kind == sql_lexer::TOK_LPAREN {
@@ -483,6 +519,17 @@ fn parse_select(p: Parser&, toks: const sql_lexer::Token[:]) -> sql_ast::Stateme
         advance(p, toks);
     }
 
+    if eat_kw(p, toks, "OFFSET") {
+        let ot = cur(p, toks);
+        if ot.kind != sql_lexer::TOK_INT || ot.int_val < 0 {
+            fail(p, "expected non-negative integer after OFFSET");
+            return st, false;
+        }
+        st.has_offset = true;
+        st.offset_val = ot.int_val;
+        advance(p, toks);
+    }
+
     return st, true;
 }
 
@@ -579,10 +626,59 @@ fn parse(sql: const u8[:]) -> sql_ast::Statement, u8[>..], bool {
         ok = true;
     }
     else if eat_kw(p, toks, "SHOW") {
-        if !expect_kw(p, toks, "TABLES", "expected TABLES after SHOW") { return st, err_vec(p), false; }
-        st.kind = sql_ast::STMT_SHOW_TABLES;
-        ok = true;
+        if eat_kw(p, toks, "TABLES") {
+            st.kind = sql_ast::STMT_SHOW_TABLES;
+            ok = true;
+        } else if eat_kw(p, toks, "STATS") {
+            st.kind = sql_ast::STMT_SHOW_STATS;
+            ok = true;
+        } else {
+            fail(p, "expected TABLES or STATS after SHOW");
+            return st, err_vec(p), false;
+        }
     }
+    else if eat_kw(p, toks, "ALTER") {
+        if !expect_kw(p, toks, "TABLE", "expected TABLE after ALTER") { return st, err_vec(p), false; }
+        let nt = cur(p, toks);
+        if nt.kind != sql_lexer::TOK_IDENT { fail(p, "expected table name after ALTER TABLE"); return st, err_vec(p), false; }
+        st.table_len = catalog::copy_name(st.table_name[0..64], nt.text[0..nt.text_len]);
+        advance(p, toks);
+        if eat_kw(p, toks, "ADD") {
+            eat_kw(p, toks, "COLUMN");
+            let ct = cur(p, toks);
+            if ct.kind != sql_lexer::TOK_IDENT { fail(p, "expected column name after ADD COLUMN"); return st, err_vec(p), false; }
+            var spec = sql_ast::empty_col_spec();
+            spec.name_len = catalog::copy_name(spec.name[0..64], ct.text[0..ct.text_len]);
+            advance(p, toks);
+            if eat_kw(p, toks, "INT") || eat_kw(p, toks, "INTEGER") || eat_kw(p, toks, "BIGINT") { spec.col_type = catalog::COL_INT; }
+            else if eat_kw(p, toks, "TEXT") || eat_kw(p, toks, "VARCHAR") || eat_kw(p, toks, "STRING") { spec.col_type = catalog::COL_TEXT; }
+            else if eat_kw(p, toks, "BOOL") || eat_kw(p, toks, "BOOLEAN") { spec.col_type = catalog::COL_BOOL; }
+            else { fail(p, "expected column type (INT, TEXT, or BOOL)"); return st, err_vec(p), false; }
+            while true {
+                if eat_kw(p, toks, "UNIQUE") { spec.flags = spec.flags | catalog::FLAG_UNIQUE; }
+                else if eat_kw(p, toks, "NOT") {
+                    if !expect_kw(p, toks, "NULL", "expected NULL after NOT") { return st, err_vec(p), false; }
+                    spec.flags = spec.flags | catalog::FLAG_NOT_NULL;
+                } else { break; }
+            }
+            st.col_specs[0] = spec;
+            st.col_spec_count = 1;
+            st.kind = sql_ast::STMT_ALTER_ADD_COL;
+            ok = true;
+        } else if eat_kw(p, toks, "RENAME") {
+            if !expect_kw(p, toks, "TO", "expected TO after RENAME") { return st, err_vec(p), false; }
+            let nn = cur(p, toks);
+            if nn.kind != sql_lexer::TOK_IDENT { fail(p, "expected new table name"); return st, err_vec(p), false; }
+            st.new_table_len = catalog::copy_name(st.new_table_name[0..64], nn.text[0..nn.text_len]);
+            advance(p, toks);
+            st.kind = sql_ast::STMT_ALTER_RENAME;
+            ok = true;
+        } else {
+            fail(p, "expected ADD COLUMN or RENAME TO after ALTER TABLE");
+            return st, err_vec(p), false;
+        }
+    }
+    else if eat_kw(p, toks, "CHECKPOINT") { st.kind = sql_ast::STMT_CHECKPOINT; ok = true; }
     else if eat_kw(p, toks, "INSERT") { st, ok = parse_insert(p, toks); }
     else if eat_kw(p, toks, "SELECT") { st, ok = parse_select(p, toks); }
     else if eat_kw(p, toks, "EXPLAIN") {

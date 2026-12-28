@@ -16,6 +16,10 @@ let STMT_SELECT_EXPR: u8 = 11;
 let STMT_EXPLAIN: u8 = 12;
 let STMT_SET: u8 = 13;
 let STMT_VACUUM: u8 = 14;
+let STMT_ALTER_ADD_COL: u8 = 15;
+let STMT_ALTER_RENAME: u8 = 16;
+let STMT_CHECKPOINT: u8 = 17;
+let STMT_SHOW_STATS: u8 = 18;
 
 let VAL_INT: u8 = 1;
 let VAL_TEXT: u8 = 2;
@@ -31,6 +35,9 @@ let OP_GTE: u8 = 6;
 let OP_IS_NULL: u8 = 7;
 let OP_IS_NOT_NULL: u8 = 8;
 let OP_LIKE: u8 = 9;
+let OP_IN: u8 = 10;
+let OP_NOT_IN: u8 = 11;
+let OP_BETWEEN: u8 = 12;
 
 let LOGIC_AND: u8 = 1;
 let LOGIC_OR: u8 = 2;
@@ -65,6 +72,11 @@ struct Predicate {
     col_len: i64,
     op: u8,
     val: Value,
+    // For BETWEEN lo AND hi
+    val_hi: Value,
+    // For IN (v1, v2, ...) / NOT IN (...)
+    list_vals: Value[8],
+    list_count: i64,
 }
 
 struct WhereClause {
@@ -101,6 +113,7 @@ struct Statement {
     value_count: i64,
     // SELECT
     select_all: bool,
+    select_distinct: bool,
     select_cols: NameBuf[16],
     select_col_count: i64,
     // INNER JOIN
@@ -129,6 +142,11 @@ struct Statement {
     order_desc: bool,
     has_limit: bool,
     limit_val: i64,
+    has_offset: bool,
+    offset_val: i64,
+    // ALTER TABLE RENAME TO
+    new_table_name: u8[64],
+    new_table_len: i64,
     // UPDATE (multi-column SET)
     set_assigns: SetAssign[16],
     set_count: i64,
@@ -149,7 +167,15 @@ fn empty_name() -> NameBuf {
 }
 
 fn empty_pred() -> Predicate {
-    return Predicate { col_name: [0; 64], col_len: 0, op: OP_EQ, val: empty_value() };
+    return Predicate {
+        col_name: [0; 64],
+        col_len: 0,
+        op: OP_EQ,
+        val: empty_value(),
+        val_hi: empty_value(),
+        list_vals: [empty_value(); 8],
+        list_count: 0,
+    };
 }
 
 fn empty_set_assign() -> SetAssign {
@@ -172,6 +198,7 @@ fn empty_stmt() -> Statement {
         values: [empty_value(); 16],
         value_count: 0,
         select_all: false,
+        select_distinct: false,
         select_cols: [empty_name(); 16],
         select_col_count: 0,
         has_join: false,
@@ -196,6 +223,10 @@ fn empty_stmt() -> Statement {
         order_desc: false,
         has_limit: false,
         limit_val: 0,
+        has_offset: false,
+        offset_val: 0,
+        new_table_name: [0; 64],
+        new_table_len: 0,
         set_assigns: [empty_set_assign(); 16],
         set_count: 0,
         where_clause: WhereClause {

@@ -146,7 +146,12 @@ fn decode_tuple(raw: const u8[:], tbl: catalog::TableDef&) -> Row, bool {
     row.row_id = codec::get_u64le(raw, 17) as! i64;
     var pos: i64 = TUP_HDR_SIZE;
     for c in tbl.col_count {
-        if pos >= raw.len { return row, false; }
+        if pos >= raw.len {
+            // Row written before ALTER TABLE ADD COLUMN -> default new column to NULL.
+            row.values[c] = sql_ast::null_value();
+            row.val_count = c + 1;
+            continue;
+        }
         let tag = raw[pos];
         pos = pos + 1;
         if tag == sql_ast::VAL_NULL {
@@ -330,6 +335,21 @@ fn match_pred(row: const Row, sch: JoinSchema&, pred: sql_ast::Predicate&) -> bo
     if pred.op == sql_ast::OP_LIKE {
         if lv.kind != sql_ast::VAL_TEXT || pred.val.kind != sql_ast::VAL_TEXT { return false; }
         return like_match(lv.text[0..lv.text_len], pred.val.text[0..pred.val.text_len]);
+    }
+    if pred.op == sql_ast::OP_BETWEEN {
+        if pred.val_hi.kind == sql_ast::VAL_NULL { return false; }
+        return compare_values(lv, pred.val) >= 0 && compare_values(lv, pred.val_hi) <= 0;
+    }
+    if pred.op == sql_ast::OP_IN || pred.op == sql_ast::OP_NOT_IN {
+        var found = false;
+        for i in pred.list_count {
+            let item = pred.list_vals[i];
+            if item.kind != sql_ast::VAL_NULL && compare_values(lv, item) == 0 {
+                found = true;
+                break;
+            }
+        }
+        return if pred.op == sql_ast::OP_IN { found } else { !found };
     }
     let cmp = compare_values(lv, pred.val);
     if pred.op == sql_ast::OP_EQ { return cmp == 0; }
@@ -591,7 +611,102 @@ fn vacuum_table(db: Database&, ti: i64) -> i64, i64, bool {
     return live_rows.len, dead_count, true;
 }
 
+fn push_stat_row(res: QueryResult&, rid: i64, k: const u8[:], v: const u8[:]) {
+    var r = empty_row(rid);
+    r.values[0].kind = sql_ast::VAL_TEXT;
+    r.values[0].text_len = catalog::copy_name(r.values[0].text[0..sql_ast::MAX_TEXT], k);
+    r.values[1].kind = sql_ast::VAL_TEXT;
+    r.values[1].text_len = catalog::copy_name(r.values[1].text[0..sql_ast::MAX_TEXT], v);
+    r.val_count = 2;
+    res.rows.push(r);
+}
+
+fn push_stat_int(res: QueryResult&, rid: i64, k: const u8[:], iv: i64) {
+    var tmp: u8[>..] = [];
+    format(tmp, iv);
+    push_stat_row(res, rid, k, tmp);
+}
+
+fn rows_equal(a: const Row, b: const Row, cols: i64) -> bool {
+    for c in cols {
+        if compare_values(a.values[c], b.values[c]) != 0 { return false; }
+    }
+    return true;
+}
+
 fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
+    if st.kind == sql_ast::STMT_CHECKPOINT {
+        let empty: u8[0] = [];
+        let lsn, lok = wal::append(db.wm, 0, db.tm.last_lsn, wal::REC_CHECKPOINT, empty[0..0]);
+        if !lok { return err_msg("CHECKPOINT WAL append failed"); }
+        wal::sync(db.wm);
+        db.dm.last_checkpoint_lsn = lsn;
+        catalog::save(db.cat, db.bp, db.dm);
+        buffer::flush_all(db.bp, db.dm);
+        disk::flush_header(db.dm);
+        disk::sync(db.dm);
+        var msg: u8[>..] = [];
+        format(msg, "CHECKPOINT (lsn=", lsn, ")");
+        return ok_msg(msg, 0);
+    }
+    if st.kind == sql_ast::STMT_SHOW_STATS {
+        var res = ok_msg("OK", 0);
+        res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "metric");
+        res.col_names[1].len = catalog::copy_name(res.col_names[1].data[0..64], "value");
+        res.col_types[0] = catalog::COL_TEXT;
+        res.col_types[1] = catalog::COL_TEXT;
+        res.col_count = 2;
+        var active_tables: i64 = 0;
+        for i in db.cat.table_count {
+            if !db.cat.tables[i].dropped { active_tables = active_tables + 1; }
+        }
+        push_stat_row(res, 1, "version", "0.0.1.0");
+        push_stat_int(res, 2, "page_size", page::PAGE_SIZE);
+        push_stat_int(res, 3, "buffer_frames", buffer::MAX_FRAMES);
+        push_stat_int(res, 4, "next_page_id", db.dm.next_page_id as! i64);
+        push_stat_int(res, 5, "tables", active_tables);
+        push_stat_int(res, 6, "wal_next_lsn", db.wm.next_lsn as! i64);
+        push_stat_int(res, 7, "wal_records", db.wm.records_written as! i64);
+        push_stat_int(res, 8, "wal_bytes", db.wm.write_offset);
+        push_stat_int(res, 9, "wal_truncated_bytes", db.wm.truncated_bytes);
+        push_stat_int(res, 10, "last_checkpoint_lsn", db.dm.last_checkpoint_lsn as! i64);
+        push_stat_int(res, 11, "tx_committed", db.tm.committed_count as! i64);
+        push_stat_int(res, 12, "tx_aborted", db.tm.aborted_count as! i64);
+        res.affected = res.rows.len;
+        return res;
+    }
+    if st.kind == sql_ast::STMT_ALTER_ADD_COL {
+        let ti = catalog::find_table(db.cat, st.table_name[0..st.table_len]);
+        if ti < 0 { return err_msg("table not found"); }
+        if db.cat.tables[ti].col_count >= catalog::MAX_COLS {
+            return err_msg("maximum column limit reached (16)");
+        }
+        let spec = st.col_specs[0];
+        let cname = spec.name[0..spec.name_len];
+        if catalog::find_column(db.cat.tables[ti], cname) >= 0 {
+            return err_msg("column already exists");
+        }
+        let ci = db.cat.tables[ti].col_count;
+        db.cat.tables[ti].columns[ci].name_len = catalog::copy_name(db.cat.tables[ti].columns[ci].name[0..catalog::MAX_NAME], cname);
+        db.cat.tables[ti].columns[ci].col_type = spec.col_type;
+        db.cat.tables[ti].columns[ci].flags = spec.flags;
+        db.cat.tables[ti].col_count = ci + 1;
+        catalog::save(db.cat, db.bp, db.dm);
+        buffer::flush_all(db.bp, db.dm);
+        return ok_msg("ALTER TABLE", 0);
+    }
+    if st.kind == sql_ast::STMT_ALTER_RENAME {
+        let ti = catalog::find_table(db.cat, st.table_name[0..st.table_len]);
+        if ti < 0 { return err_msg("table not found"); }
+        let nname = st.new_table_name[0..st.new_table_len];
+        if catalog::find_table(db.cat, nname) >= 0 {
+            return err_msg("target table name already exists");
+        }
+        db.cat.tables[ti].name_len = catalog::copy_name(db.cat.tables[ti].name[0..catalog::MAX_NAME], nname);
+        catalog::save(db.cat, db.bp, db.dm);
+        buffer::flush_all(db.bp, db.dm);
+        return ok_msg("ALTER TABLE", 0);
+    }
     if st.kind == sql_ast::STMT_BEGIN {
         let tid, ok = tx::begin(db.tm, db.wm);
         if !ok { return err_msg("transaction already active or WAL error"); }
@@ -962,6 +1077,31 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
                 }
                 res.rows.push(out_r);
             }
+            if st.has_order_by && res.rows.len > 1 {
+                let g_sort_idx = if st.agg_kind != sql_ast::AGG_NONE && catalog::str_eq_ci(st.order_col[0..st.order_col_len], agg_col_label(st.agg_kind)) { 1 } else { 0 };
+                for i in 1..res.rows.len {
+                    var j = i;
+                    while j > 0 {
+                        let cmp = compare_values(res.rows[j - 1].values[g_sort_idx], res.rows[j].values[g_sort_idx]);
+                        let need_swap = if st.order_desc { cmp < 0 } else { cmp > 0 };
+                        if !need_swap { break; }
+                        let tmp = res.rows[j - 1];
+                        res.rows[j - 1] = res.rows[j];
+                        res.rows[j] = tmp;
+                        j = j - 1;
+                    }
+                }
+            }
+            if st.has_offset || st.has_limit {
+                var paged: Row[>..] = [];
+                var start = if st.has_offset { st.offset_val } else { 0 };
+                if start > res.rows.len { start = res.rows.len; }
+                var end = res.rows.len;
+                if st.has_limit && start + st.limit_val < end { end = start + st.limit_val; }
+                for i in start..end { paged.push(res.rows[i]); }
+                res.rows.clear();
+                for i in paged.len { res.rows.push(paged[i]); }
+            }
             res.affected = res.rows.len;
             return res;
         }
@@ -1015,15 +1155,28 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
                 }
             }
         }
-        var take = combined.len;
-        if st.has_limit && st.limit_val < take { take = st.limit_val; }
-        for i in take {
+        var start_idx: i64 = if st.has_offset { st.offset_val } else { 0 };
+        var projected: Row[>..] = [];
+        for i in combined.len {
             var prow = empty_row(combined[i].row_id);
             for p in res.col_count {
                 prow.values[p] = combined[i].values[proj_idx[p]];
             }
             prow.val_count = res.col_count;
-            res.rows.push(prow);
+            if st.select_distinct {
+                var dup = false;
+                for d in projected.len {
+                    if rows_equal(projected[d], prow, res.col_count) { dup = true; break; }
+                }
+                if dup { continue; }
+            }
+            projected.push(prow);
+        }
+        if start_idx > projected.len { start_idx = projected.len; }
+        var end_idx = projected.len;
+        if st.has_limit && start_idx + st.limit_val < end_idx { end_idx = start_idx + st.limit_val; }
+        for i in start_idx..end_idx {
+            res.rows.push(projected[i]);
         }
         res.affected = res.rows.len;
         return res;
