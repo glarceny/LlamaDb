@@ -119,10 +119,8 @@ def main():
             ):
                 rr = run_psql(bad_ddl)
                 assert rr.returncode != 0 and "transaction block" in rr.stderr, f"DDL guard failed for: {bad_ddl}"
+                run_psql("ROLLBACK;")
             ok("VACUUM, CHECKPOINT, ANALYZE, DUMP, psql \\dt/\\l/\\du, and all 5 DDL-in-TX guards passed")
-        finally:
-            proc.terminate()
-            proc.wait(timeout=5)
 
             # 6b. Native FLOAT64 + SHOW ALL; + DUMP round-trip
             assert run_psql("CREATE TABLE metrics (id INT PRIMARY KEY, label TEXT, val FLOAT);").returncode == 0
@@ -134,8 +132,11 @@ def main():
             assert "btree_fanout|300" in run_psql("SHOW ALL;").stdout
             assert "12.5" in run_psql("DUMP metrics;").stdout
             ok("native FLOAT64 (INT->FLOAT, SUM=29.75), SHOW ALL;, and DUMP float verified")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
 
-            # 7. Full server restart & durability check
+        # 7. Full server restart & durability check
         proc2 = subprocess.Popen(
             [LLAMAD, db, "5588", "--ssl-cert", cert, "--ssl-key", key],
             env=senv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
