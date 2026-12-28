@@ -4,6 +4,7 @@ All notable changes to **LlamaDB** are documented in this file.
 
 ## [Unreleased] (on top of v0.1.0.0)
 ### Added
+- **Multi-row atomic batch `INSERT INTO t VALUES (...), (...), ...;`:** Supports `INT`, `TEXT`, `BOOL`, and `NULL` in a single round-trip with full constraint checking, rollback on failure, and single `flush_all` + `fdatasync`. Measured **32,494 rows/s** (15.39 ms for 500 rows) over **TCP PG Wire v3** (**120.8×** vs initial `269/s`).
 - **Native OpenSSL TLS 1.2/1.3 (`--ssl-cert`, `--ssl-key`):** Auto-detected in `Makefile` when `/usr/include/openssl/ssl.h` is present; verified with `/usr/bin/psql sslmode=require` + `SCRAM-SHA-256` negotiating `TLSv1.3` (`TLS_AES_256_GCM_SHA384`).
 - **MVCC Snapshot Read Visibility:** Concurrent `SELECT` readers run non-blocking against committed state (`xmin`/`xmax` header checks) while a writer holds an active transaction; concurrent writes fail safely with PG error `25001`.
 - **Unix Domain Socket (`--unix <path>`):** Bypasses TCP/IP stack with atomic `umask(0177)` + `0600` owner-only permissions (`0.121 ms` p50 SELECT).

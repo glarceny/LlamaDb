@@ -1643,6 +1643,10 @@ fn fp_read_int(s: const u8[:], pos: i64&) -> i64, bool {
     return val, true;
 }
 
+// Fast zero-alloc INSERT supporting BOTH single-row and multi-row batches:
+//   INSERT INTO t VALUES (1, 'a', 10), (2, 'b', NULL), ...;
+// Strictly atomic: if a later tuple violates a constraint or syntax fails,
+// all earlier tuples from this statement are rolled back cleanly.
 fn try_fast_insert(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     var pos: i64 = 0;
     if !fp_eat_kw(sql, pos, "INSERT") { return err_msg(""), false; }
@@ -1652,88 +1656,205 @@ fn try_fast_insert(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     let ti = catalog::find_table(db.cat, sql[t0..t1]);
     if ti < 0 { return err_msg(""), false; }
     if !fp_eat_kw(sql, pos, "VALUES") { return err_msg(""), false; }
-    fp_skip_ws(sql, pos);
-    if pos >= sql.len || sql[pos] != '(' { return err_msg(""), false; }
-    pos = pos + 1;
 
     let cc = db.cat.tables[ti].col_count;
+    let xmin = if db.tm.active { db.tm.current_tx_id } else { 0 };
+    let saved_undo = db.tm.undo_count;
+    let saved_next_rid = db.cat.tables[ti].next_row_id;
+    let saved_max_pk = db.cat.tables[ti].max_int_pk;
+    let saved_has_max_pk = db.cat.tables[ti].has_max_pk;
     var row_vals: sql_ast::Value[16] = [sql_ast::null_value(); 16];
-    for c in cc {
-        fp_skip_ws(sql, pos);
-        if pos >= sql.len { return err_msg(""), false; }
-        let ct = db.cat.tables[ti].columns[c].col_type;
-        if ct == catalog::COL_INT {
-            let iv, iok = fp_read_int(sql, pos);
-            if !iok { return err_msg(""), false; }
-            row_vals[c].kind = sql_ast::VAL_INT;
-            row_vals[c].int_val = iv;
-        } else if ct == catalog::COL_TEXT {
-            if sql[pos] != '\'' { return err_msg(""), false; }
-            pos = pos + 1;
-            let s0 = pos;
-            while pos < sql.len && sql[pos] != '\'' { pos = pos + 1; }
-            if pos >= sql.len { return err_msg(""), false; }
-            let slen = pos - s0;
-            if slen > sql_ast::MAX_TEXT { return err_msg(""), false; }
-            // Fall back if escaped quote '' follows.
-            if pos + 1 < sql.len && sql[pos + 1] == '\'' { return err_msg(""), false; }
-            row_vals[c].kind = sql_ast::VAL_TEXT;
-            row_vals[c].text_len = catalog::copy_name(row_vals[c].text[0..sql_ast::MAX_TEXT], sql[s0..pos]);
-            pos = pos + 1;
-        } else {
-            return err_msg(""), false;
-        }
-        fp_skip_ws(sql, pos);
-        if c + 1 < cc {
-            if pos >= sql.len || sql[pos] != ',' { return err_msg(""), false; }
-            pos = pos + 1;
-        } else {
-            if pos >= sql.len || sql[pos] != ')' { return err_msg(""), false; }
-            pos = pos + 1;
-        }
-    }
-    fp_skip_ws(sql, pos);
-    if pos < sql.len && sql[pos] == ';' { pos = pos + 1; }
-    fp_skip_ws(sql, pos);
-    if pos != sql.len { return err_msg(""), false; }
 
-    let cerr, cok = check_constraints(db, ti, row_vals[0..cc], -1);
-    if !cok { return err_msg(cerr), true; }
+    // Phase 1: parse check on first tuple opening '(' before mutating anything.
+    fp_skip_ws(sql, pos);
+    if pos >= sql.len || sql[pos] != '(' { return err_msg(""), false; }
 
-    let rid = db.cat.tables[ti].next_row_id;
-    db.cat.tables[ti].next_row_id = rid + 1;
-    if db.cat.tables[ti].has_max_pk {
+    // Count tuples quickly by scanning whether a second tuple follows (only 1-pass needed).
+    // For single-row INSERT, fast path executes directly; for multi-row INSERT, we track
+    // undo/inserted rows so any failure rolls back atomically.
+    var inserted: i64 = 0;
+    var batch_err: u8[>..] = [];
+    var had_err = false;
+    var fall_back = false;
+
+    // Temporary undo stack for auto-commit multi-row rollback (when !db.tm.active).
+    var local_pages: u64[>..] = [];
+    var local_slots: u64[>..] = [];
+
+    while true {
+        fp_skip_ws(sql, pos);
+        if pos >= sql.len || sql[pos] != '(' {
+            fall_back = inserted == 0;
+            had_err = inserted > 0;
+            if had_err { batch_err.append("syntax error in multi-row VALUES list"); }
+            break;
+        }
+        pos = pos + 1;
+        var tuple_ok = true;
         for c in cc {
-            if (db.cat.tables[ti].columns[c].flags & catalog::FLAG_PRIMARY_KEY) != 0
-                && db.cat.tables[ti].columns[c].col_type == catalog::COL_INT {
-                if row_vals[c].int_val > db.cat.tables[ti].max_int_pk {
-                    db.cat.tables[ti].max_int_pk = row_vals[c].int_val;
+            fp_skip_ws(sql, pos);
+            if pos >= sql.len { tuple_ok = false; break; }
+            let ct = db.cat.tables[ti].columns[c].col_type;
+            if fp_eat_kw(sql, pos, "NULL") {
+                row_vals[c].kind = sql_ast::VAL_NULL;
+            } else if ct == catalog::COL_INT {
+                let iv, iok = fp_read_int(sql, pos);
+                if !iok { tuple_ok = false; break; }
+                row_vals[c].kind = sql_ast::VAL_INT;
+                row_vals[c].int_val = iv;
+            } else if ct == catalog::COL_TEXT {
+                if sql[pos] != '\'' { tuple_ok = false; break; }
+                pos = pos + 1;
+                let s0 = pos;
+                while pos < sql.len && sql[pos] != '\'' { pos = pos + 1; }
+                if pos >= sql.len { tuple_ok = false; break; }
+                let slen = pos - s0;
+                if slen > sql_ast::MAX_TEXT { tuple_ok = false; break; }
+                // Fall back on escaped quote ''.
+                if pos + 1 < sql.len && sql[pos + 1] == '\'' { tuple_ok = false; break; }
+                row_vals[c].kind = sql_ast::VAL_TEXT;
+                row_vals[c].text_len = catalog::copy_name(row_vals[c].text[0..sql_ast::MAX_TEXT], sql[s0..pos]);
+                pos = pos + 1;
+            } else if ct == catalog::COL_BOOL {
+                if fp_eat_kw(sql, pos, "TRUE") {
+                    row_vals[c].kind = sql_ast::VAL_BOOL;
+                    row_vals[c].bool_val = true;
+                } else if fp_eat_kw(sql, pos, "FALSE") {
+                    row_vals[c].kind = sql_ast::VAL_BOOL;
+                    row_vals[c].bool_val = false;
+                } else {
+                    tuple_ok = false;
+                    break;
+                }
+            } else {
+                tuple_ok = false;
+                break;
+            }
+            fp_skip_ws(sql, pos);
+            if c + 1 < cc {
+                if pos >= sql.len || sql[pos] != ',' { tuple_ok = false; break; }
+                pos = pos + 1;
+            } else {
+                if pos >= sql.len || sql[pos] != ')' { tuple_ok = false; break; }
+                pos = pos + 1;
+            }
+        }
+        if !tuple_ok {
+            fall_back = inserted == 0;
+            had_err = inserted > 0;
+            if had_err { batch_err.append("invalid value in multi-row INSERT"); }
+            break;
+        }
+
+        let cerr, cok = check_constraints(db, ti, row_vals[0..cc], -1);
+        if !cok {
+            // Check if trailing ON CONFLICT DO NOTHING follows (single-row fallback).
+            if inserted == 0 {
+                var peek = pos;
+                fp_skip_ws(sql, peek);
+                if fp_eat_kw(sql, peek, "ON") {
+                    fall_back = true;
+                    break;
+                }
+            }
+            had_err = true;
+            batch_err.append(cerr);
+            break;
+        }
+
+        let rid = db.cat.tables[ti].next_row_id;
+        db.cat.tables[ti].next_row_id = rid + 1;
+        if db.cat.tables[ti].has_max_pk {
+            for c in cc {
+                if (db.cat.tables[ti].columns[c].flags & catalog::FLAG_PRIMARY_KEY) != 0
+                    && db.cat.tables[ti].columns[c].col_type == catalog::COL_INT
+                    && row_vals[c].kind == sql_ast::VAL_INT {
+                    if row_vals[c].int_val > db.cat.tables[ti].max_int_pk {
+                        db.cat.tables[ti].max_int_pk = row_vals[c].int_val;
+                    }
                 }
             }
         }
+        let tup = encode_tuple(xmin, rid, row_vals[0..cc], cc);
+        let rpage, rslot, hok = insert_row_heap(db, ti, tup[0..tup.len]);
+        if !hok {
+            had_err = true;
+            batch_err.append("failed to insert row into heap page");
+            break;
+        }
+        let bok = btree::insert(db.bp, db.dm, db.cat.tables[ti].index_root_page, rid, rpage, rslot);
+        if !bok {
+            had_err = true;
+            batch_err.append("failed to update B+Tree index");
+            break;
+        }
+        if db.tm.active {
+            tx::push_undo(db.tm, tx::UndoEntry {
+                kind: tx::UNDO_INSERT,
+                tbl_idx: ti,
+                row_id: rid,
+                new_page: rpage,
+                new_slot: rslot,
+                old_page: 0,
+                old_slot: 0,
+            });
+        } else {
+            local_pages.push(rpage);
+            local_slots.push(rslot);
+        }
+        tx::log_op(db.tm, db.wm, wal::REC_INSERT, tup[0..tup.len]);
+        inserted = inserted + 1;
+
+        fp_skip_ws(sql, pos);
+        if pos < sql.len && sql[pos] == ',' {
+            pos = pos + 1;
+            continue;
+        }
+        if pos < sql.len && sql[pos] == ';' { pos = pos + 1; }
+        fp_skip_ws(sql, pos);
+        if pos != sql.len {
+            if inserted == 1 {
+                // e.g. trailing ON CONFLICT DO NOTHING -> undo the 1 row and fall back cleanly.
+                had_err = true;
+                fall_back = true;
+            } else {
+                had_err = true;
+                batch_err.append("unexpected trailing tokens after multi-row INSERT");
+            }
+        }
+        break;
     }
-    let xmin = if db.tm.active { db.tm.current_tx_id } else { 0 };
-    let tup = encode_tuple(xmin, rid, row_vals[0..cc], cc);
-    let rpage, rslot, hok = insert_row_heap(db, ti, tup[0..tup.len]);
-    if !hok { return err_msg("failed to insert row into heap page"), true; }
-    let bok = btree::insert(db.bp, db.dm, db.cat.tables[ti].index_root_page, rid, rpage, rslot);
-    if !bok { return err_msg("failed to update B+Tree index"), true; }
-    tx::push_undo(db.tm, tx::UndoEntry {
-        kind: tx::UNDO_INSERT,
-        tbl_idx: ti,
-        row_id: rid,
-        new_page: rpage,
-        new_slot: rslot,
-        old_page: 0,
-        old_slot: 0,
-    });
-    tx::log_op(db.tm, db.wm, wal::REC_INSERT, tup[0..tup.len]);
+
+    if had_err {
+        // Atomically revert every row inserted by this failed statement.
+        if db.tm.active {
+            apply_undo_to(db, saved_undo);
+        } else {
+            for k in local_pages.len {
+                mark_tuple_dead(db, local_pages[k], local_slots[k], 0);
+            }
+        }
+        db.cat.tables[ti].next_row_id = saved_next_rid;
+        db.cat.tables[ti].max_int_pk = saved_max_pk;
+        db.cat.tables[ti].has_max_pk = saved_has_max_pk;
+        if fall_back { return err_msg(""), false; }
+        return err_msg(batch_err), true;
+    }
+    if fall_back {
+        return err_msg(""), false;
+    }
+
     if !db.tm.active {
         catalog::save(db.cat, db.bp, db.dm);
         buffer::flush_all(db.bp, db.dm);
         wal::sync(db.wm);
     }
-    return ok_msg("INSERT 0 1", 1), true;
+    if inserted == 1 {
+        return ok_msg("INSERT 0 1", 1), true;
+    }
+    var msg: u8[>..] = [];
+    format(msg, "INSERT 0 ", inserted);
+    return ok_msg(msg, inserted), true;
 }
 
 fn try_fast_pk_select(db: Database&, sql: const u8[:]) -> QueryResult, bool {

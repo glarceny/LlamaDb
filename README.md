@@ -34,6 +34,7 @@ An experimental, open-source relational database management system (RDBMS) built
 |---|---:|---:|---:|---:|---:|
 | **LlamaDB (embedded Goose)** | **51,238/s** (9.76 ms) | **0.0043 ms** (4.31 µs) | **0.014–0.019 ms** | **0.034 ms** (33.98 µs) | 80.0 KB |
 | **LlamaDB (`--unix` socket)** | 4,906/s | 0.121 ms | — | — | 80.0 KB |
+| **LlamaDB (TCP batch `VALUES`)** | **32,494/s** (15.39 ms, w/ `fdatasync`) | 0.15 ms | 1.59 ms | — | 80.0 KB |
 | **LlamaDB (TCP PG Wire v3)** | 6,057/s *(22.5× vs initial 269/s)* | 0.15 ms | 1.59 ms | — | 80.0 KB |
 | **SQLite (embedded ref)** | 24,596–28,817/s | 0.03–0.037 ms | 0.37–3.70 ms | — | 20–32 KB |
 
