@@ -92,7 +92,10 @@ test-real: build-server
 test-float: build-server
 	python3 tests/integration/test_float_and_audit.py
 
-test: test-storage test-v0010 test-advanced test-v2 test-v3 test-v4 test-pgwire test-security test-real test-float
+test-index: build-server
+	python3 tests/integration/test_secondary_index_and_crash.py
+
+test: test-storage test-v0010 test-advanced test-v2 test-v3 test-v4 test-pgwire test-security test-real test-float test-index
 
 clean:
 	rm -rf $(BUILD_DIR)

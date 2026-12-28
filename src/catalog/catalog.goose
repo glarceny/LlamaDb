@@ -36,6 +36,12 @@ struct TableDef {
     max_int_pk: i64,
     has_max_pk: bool,
     dropped: bool,
+    // Persistent secondary B+Tree index (i64 column -> RID(page, slot)).
+    sec_idx_name: u8[64],
+    sec_idx_name_len: i64,
+    sec_idx_col: i64,       // -1 = none
+    sec_idx_root_page: u64, // 0 = none
+    sec_idx_unique: bool,
 }
 
 struct Catalog {
@@ -60,6 +66,11 @@ fn empty_table() -> TableDef {
         max_int_pk: 0,
         has_max_pk: false,
         dropped: false,
+        sec_idx_name: [0; 64],
+        sec_idx_name_len: 0,
+        sec_idx_col: -1,
+        sec_idx_root_page: 0,
+        sec_idx_unique: false,
     };
 }
 
@@ -165,6 +176,38 @@ fn save(cat: Catalog&, bp: buffer::BufferPool&, dm: disk::DiskManager&) -> bool 
         }
     }
 
+    // Backward-compatible secondary index section tagged with magic "SEC1" (0x31434553).
+    var sec_cnt: u32 = 0;
+    for i in cat.table_count {
+        if !cat.tables[i].dropped && cat.tables[i].sec_idx_root_page != 0 && cat.tables[i].sec_idx_col >= 0 {
+            sec_cnt = sec_cnt + 1;
+        }
+    }
+    if sec_cnt > 0 {
+        codec::put_u32le(tmp4[0..4], 0, 0x31434553);
+        for k in 4 { payload.push(tmp4[k]); }
+        codec::put_u32le(tmp4[0..4], 0, sec_cnt);
+        for k in 4 { payload.push(tmp4[k]); }
+        var active_i: u32 = 0;
+        for i in cat.table_count {
+            if cat.tables[i].dropped { continue; }
+            if cat.tables[i].sec_idx_root_page != 0 && cat.tables[i].sec_idx_col >= 0 {
+                codec::put_u32le(tmp4[0..4], 0, active_i);
+                for k in 4 { payload.push(tmp4[k]); }
+                let ilen = cat.tables[i].sec_idx_name_len;
+                codec::put_u32le(tmp4[0..4], 0, ilen as u32);
+                for k in 4 { payload.push(tmp4[k]); }
+                for k in ilen { payload.push(cat.tables[i].sec_idx_name[k]); }
+                codec::put_u32le(tmp4[0..4], 0, cat.tables[i].sec_idx_col as u32);
+                for k in 4 { payload.push(tmp4[k]); }
+                codec::put_u64le(tmp8[0..8], 0, cat.tables[i].sec_idx_root_page);
+                for k in 8 { payload.push(tmp8[k]); }
+                payload.push(if cat.tables[i].sec_idx_unique { 1 } else { 0 });
+            }
+            active_i = active_i + 1;
+        }
+    }
+
     if dm.catalog_root_page == 0 {
         let f, pid, ok = buffer::new_page(bp, dm, page::TYPE_META);
         if !ok { return false; }
@@ -242,6 +285,37 @@ fn load(bp: buffer::BufferPool&, dm: disk::DiskManager&) -> Catalog, bool {
         }
         cat.tables[ti] = tbl;
         cat.table_count = ti + 1;
+    }
+    // Optional backward-compatible secondary index section ("SEC1").
+    if pos + 8 <= raw.len && codec::get_u32le(raw, pos) == 0x31434553 {
+        pos = pos + 4;
+        let scnt = codec::get_u32le(raw, pos) as i64;
+        pos = pos + 4;
+        if scnt >= 0 && scnt <= cat.table_count {
+            for _ in scnt {
+                if pos + 8 > raw.len { break; }
+                let tidx = codec::get_u32le(raw, pos) as i64; pos = pos + 4;
+                let ilen = codec::get_u32le(raw, pos) as i64; pos = pos + 4;
+                if ilen < 0 || ilen > MAX_NAME || pos + ilen + 13 > raw.len {
+                    buffer::unpin_page(bp, f, false);
+                    return cat, false;
+                }
+                if tidx >= 0 && tidx < cat.table_count {
+                    cat.tables[tidx].sec_idx_name_len = copy_name(cat.tables[tidx].sec_idx_name[0..MAX_NAME], raw[pos..pos + ilen]);
+                    pos = pos + ilen;
+                    let scol = codec::get_u32le(raw, pos) as i64; pos = pos + 4;
+                    let sroot = codec::get_u64le(raw, pos); pos = pos + 8;
+                    let suniq = raw[pos] != 0; pos = pos + 1;
+                    if scol >= 0 && scol < cat.tables[tidx].col_count && sroot != 0 {
+                        cat.tables[tidx].sec_idx_col = scol;
+                        cat.tables[tidx].sec_idx_root_page = sroot;
+                        cat.tables[tidx].sec_idx_unique = suniq;
+                    }
+                } else {
+                    pos = pos + ilen + 13;
+                }
+            }
+        }
     }
     buffer::unpin_page(bp, f, false);
     return cat, true;

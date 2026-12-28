@@ -670,9 +670,19 @@ fn vacuum_table(db: Database&, ti: i64) -> i64, i64, bool {
     let new_root, rok = btree::create_tree(db.bp, db.dm);
     if !rok { return 0, 0, false; }
 
+    var new_sec_root: u64 = 0;
+    let scol = db.cat.tables[ti].sec_idx_col;
+    if db.cat.tables[ti].sec_idx_root_page != 0 && scol >= 0 {
+        let sr, srok = btree::create_tree(db.bp, db.dm);
+        if srok { new_sec_root = sr; }
+    }
+
     db.cat.tables[ti].heap_first_page = 0;
     db.cat.tables[ti].heap_last_page = 0;
     db.cat.tables[ti].index_root_page = new_root;
+    if new_sec_root != 0 {
+        db.cat.tables[ti].sec_idx_root_page = new_sec_root;
+    }
 
     for i in live_rows.len {
         let r = live_rows[i];
@@ -680,6 +690,9 @@ fn vacuum_table(db: Database&, ti: i64) -> i64, i64, bool {
         let np, ns, hok = insert_row_heap(db, ti, tup[0..tup.len]);
         if !hok { return 0, 0, false; }
         btree::insert(db.bp, db.dm, db.cat.tables[ti].index_root_page, r.row_id, np, ns);
+        if new_sec_root != 0 && scol < r.val_count && r.values[scol].kind == sql_ast::VAL_INT {
+            btree::insert(db.bp, db.dm, db.cat.tables[ti].sec_idx_root_page, r.values[scol].int_val, np, ns);
+        }
     }
     catalog::save(db.cat, db.bp, db.dm);
     buffer::flush_all(db.bp, db.dm);
@@ -846,6 +859,10 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         db.cat.tables[ti].heap_first_page = 0;
         db.cat.tables[ti].heap_last_page = 0;
         db.cat.tables[ti].index_root_page = new_root;
+        if db.cat.tables[ti].sec_idx_root_page != 0 && db.cat.tables[ti].sec_idx_col >= 0 {
+            let sr, srok = btree::create_tree(db.bp, db.dm);
+            if srok { db.cat.tables[ti].sec_idx_root_page = sr; }
+        }
         db.cat.tables[ti].next_row_id = 1;
         db.cat.tables[ti].max_int_pk = 0;
         db.cat.tables[ti].has_max_pk = true; // freshly emptied -> HWM is exact
@@ -1064,6 +1081,28 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             return err_msg(cerr);
         }
 
+        let scol_i = db.cat.tables[ti].sec_idx_col;
+        if db.cat.tables[ti].sec_idx_unique && db.cat.tables[ti].sec_idx_root_page != 0 && scol_i >= 0 && scol_i < cc && row_vals[scol_i].kind == sql_ast::VAL_INT {
+            let srp, srs, sfound = btree::search(db.bp, db.dm, db.cat.tables[ti].sec_idx_root_page, row_vals[scol_i].int_val);
+            if sfound {
+                let sf, sfok = buffer::fetch_page(db.bp, db.dm, srp);
+                var dup_sec = false;
+                if sfok {
+                    let sraw, srok = page::get_tuple(buffer::frame_slice(db.bp, sf), srs as i64);
+                    if srok {
+                        let srow, sdok = decode_tuple(sraw, db.cat.tables[ti]);
+                        if sdok && srow.values[scol_i].kind == sql_ast::VAL_INT && srow.values[scol_i].int_val == row_vals[scol_i].int_val {
+                            dup_sec = true;
+                        }
+                    }
+                    buffer::unpin_page(db.bp, sf, false);
+                }
+                if dup_sec {
+                    if st.on_conflict_nothing { return ok_msg("INSERT 0 0", 0); }
+                    return err_msg("UNIQUE INDEX constraint violation");
+                }
+            }
+        }
         let rid = db.cat.tables[ti].next_row_id;
         db.cat.tables[ti].next_row_id = rid + 1;
         // Maintain monotonic high-water mark when tracking is active (or on first insert).
@@ -1085,6 +1124,10 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         if !hok { return err_msg("failed to insert row into heap page"); }
         let bok = btree::insert(db.bp, db.dm, db.cat.tables[ti].index_root_page, rid, rpage, rslot);
         if !bok { return err_msg("failed to update B+Tree index"); }
+        let scol = db.cat.tables[ti].sec_idx_col;
+        if db.cat.tables[ti].sec_idx_root_page != 0 && scol >= 0 && scol < cc && row_vals[scol].kind == sql_ast::VAL_INT {
+            btree::insert(db.bp, db.dm, db.cat.tables[ti].sec_idx_root_page, row_vals[scol].int_val, rpage, rslot);
+        }
         tx::push_undo(db.tm, tx::UndoEntry {
             kind: tx::UNDO_INSERT,
             tbl_idx: ti,
@@ -1623,6 +1666,10 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             let npage, nslot, hok = insert_row_heap(db, ti, tup[0..tup.len]);
             if hok {
                 btree::insert(db.bp, db.dm, db.cat.tables[ti].index_root_page, upd_keys[i], npage, nslot);
+                let scol_u = db.cat.tables[ti].sec_idx_col;
+                if db.cat.tables[ti].sec_idx_root_page != 0 && scol_u >= 0 && scol_u < nr.val_count && nr.values[scol_u].kind == sql_ast::VAL_INT {
+                    btree::insert(db.bp, db.dm, db.cat.tables[ti].sec_idx_root_page, nr.values[scol_u].int_val, npage, nslot);
+                }
                 if db.cat.tables[ti].has_max_pk {
                     for c in db.cat.tables[ti].col_count {
                         if (db.cat.tables[ti].columns[c].flags & catalog::FLAG_PRIMARY_KEY) != 0
@@ -1873,6 +1920,29 @@ fn try_fast_insert(db: Database&, sql: const u8[:]) -> QueryResult, bool {
             break;
         }
 
+        let scol_chk = db.cat.tables[ti].sec_idx_col;
+        if db.cat.tables[ti].sec_idx_unique && db.cat.tables[ti].sec_idx_root_page != 0 && scol_chk >= 0 && scol_chk < cc && row_vals[scol_chk].kind == sql_ast::VAL_INT {
+            let srp, srs, sfound = btree::search(db.bp, db.dm, db.cat.tables[ti].sec_idx_root_page, row_vals[scol_chk].int_val);
+            if sfound {
+                let sf, sfok = buffer::fetch_page(db.bp, db.dm, srp);
+                var dup_sec = false;
+                if sfok {
+                    let sraw, srok = page::get_tuple(buffer::frame_slice(db.bp, sf), srs as i64);
+                    if srok {
+                        let srow, sdok = decode_tuple(sraw, db.cat.tables[ti]);
+                        if sdok && srow.values[scol_chk].kind == sql_ast::VAL_INT && srow.values[scol_chk].int_val == row_vals[scol_chk].int_val {
+                            dup_sec = true;
+                        }
+                    }
+                    buffer::unpin_page(db.bp, sf, false);
+                }
+                if dup_sec {
+                    had_err = true;
+                    batch_err.append("UNIQUE INDEX constraint violation");
+                    break;
+                }
+            }
+        }
         let rid = db.cat.tables[ti].next_row_id;
         db.cat.tables[ti].next_row_id = rid + 1;
         if db.cat.tables[ti].has_max_pk {
@@ -1898,6 +1968,10 @@ fn try_fast_insert(db: Database&, sql: const u8[:]) -> QueryResult, bool {
             had_err = true;
             batch_err.append("failed to update B+Tree index");
             break;
+        }
+        let scol = db.cat.tables[ti].sec_idx_col;
+        if db.cat.tables[ti].sec_idx_root_page != 0 && scol >= 0 && scol < cc && row_vals[scol].kind == sql_ast::VAL_INT {
+            btree::insert(db.bp, db.dm, db.cat.tables[ti].sec_idx_root_page, row_vals[scol].int_val, rpage, rslot);
         }
         if db.tm.active {
             tx::push_undo(db.tm, tx::UndoEntry {
@@ -2007,7 +2081,9 @@ fn try_fast_pk_select(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     if !wok { return err_msg(""), false; }
     let pci = catalog::find_column(db.cat.tables[ti], sql[w0..w1]);
     if pci < 0 { return err_msg(""), false; }
-    if (db.cat.tables[ti].columns[pci].flags & catalog::FLAG_PRIMARY_KEY) == 0 { return err_msg(""), false; }
+    let is_pk = (db.cat.tables[ti].columns[pci].flags & catalog::FLAG_PRIMARY_KEY) != 0;
+    let is_sec = db.cat.tables[ti].sec_idx_root_page != 0 && db.cat.tables[ti].sec_idx_col == pci;
+    if !is_pk && !is_sec { return err_msg(""), false; }
     if db.cat.tables[ti].columns[pci].col_type != catalog::COL_INT { return err_msg(""), false; }
     fp_skip_ws(sql, pos);
     if pos >= sql.len || sql[pos] != '=' { return err_msg(""), false; }
@@ -2043,7 +2119,8 @@ fn try_fast_pk_select(db: Database&, sql: const u8[:]) -> QueryResult, bool {
         res.col_types[p] = col.col_type;
     }
 
-    let rp, rs, found = btree::search(db.bp, db.dm, db.cat.tables[ti].index_root_page, key_val);
+    let idx_root_lookup = if is_pk { db.cat.tables[ti].index_root_page } else { db.cat.tables[ti].sec_idx_root_page };
+    let rp, rs, found = btree::search(db.bp, db.dm, idx_root_lookup, key_val);
     if !found {
         return res, false; // let slow path confirm (in case row_id != pk_val)
     }
@@ -2254,7 +2331,9 @@ fn try_fast_pk_delete(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     if !wok { return err_msg(""), false; }
     let pci = catalog::find_column(db.cat.tables[ti], sql[w0..w1]);
     if pci < 0 { return err_msg(""), false; }
-    if (db.cat.tables[ti].columns[pci].flags & catalog::FLAG_PRIMARY_KEY) == 0 { return err_msg(""), false; }
+    let is_pk = (db.cat.tables[ti].columns[pci].flags & catalog::FLAG_PRIMARY_KEY) != 0;
+    let is_sec = db.cat.tables[ti].sec_idx_root_page != 0 && db.cat.tables[ti].sec_idx_col == pci;
+    if !is_pk && !is_sec { return err_msg(""), false; }
     if db.cat.tables[ti].columns[pci].col_type != catalog::COL_INT { return err_msg(""), false; }
     fp_skip_ws(sql, pos);
     if pos >= sql.len || sql[pos] != '=' { return err_msg(""), false; }
@@ -2266,7 +2345,8 @@ fn try_fast_pk_delete(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     fp_skip_ws(sql, pos);
     if pos != sql.len { return err_msg(""), false; }
 
-    let rp, rs, found = btree::search(db.bp, db.dm, db.cat.tables[ti].index_root_page, key_val);
+    let idx_root_lookup = if is_pk { db.cat.tables[ti].index_root_page } else { db.cat.tables[ti].sec_idx_root_page };
+    let rp, rs, found = btree::search(db.bp, db.dm, idx_root_lookup, key_val);
     if !found { return err_msg(""), false; }
     let f, fok = buffer::fetch_page(db.bp, db.dm, rp);
     if !fok { return err_msg(""), false; }
@@ -2374,7 +2454,9 @@ fn try_fast_pk_update(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     if !wok { return err_msg(""), false; }
     let pci = catalog::find_column(db.cat.tables[ti], sql[w0..w1]);
     if pci < 0 { return err_msg(""), false; }
-    if (db.cat.tables[ti].columns[pci].flags & catalog::FLAG_PRIMARY_KEY) == 0 { return err_msg(""), false; }
+    let is_pk = (db.cat.tables[ti].columns[pci].flags & catalog::FLAG_PRIMARY_KEY) != 0;
+    let is_sec = db.cat.tables[ti].sec_idx_root_page != 0 && db.cat.tables[ti].sec_idx_col == pci;
+    if !is_pk && !is_sec { return err_msg(""), false; }
     if db.cat.tables[ti].columns[pci].col_type != catalog::COL_INT { return err_msg(""), false; }
     fp_skip_ws(sql, pos);
     if pos >= sql.len || sql[pos] != '=' { return err_msg(""), false; }
@@ -2386,7 +2468,8 @@ fn try_fast_pk_update(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     fp_skip_ws(sql, pos);
     if pos != sql.len { return err_msg(""), false; }
 
-    let rp, rs, found = btree::search(db.bp, db.dm, db.cat.tables[ti].index_root_page, key_val);
+    let idx_root_lookup = if is_pk { db.cat.tables[ti].index_root_page } else { db.cat.tables[ti].sec_idx_root_page };
+    let rp, rs, found = btree::search(db.bp, db.dm, idx_root_lookup, key_val);
     if !found { return err_msg(""), false; }
     let f, fok = buffer::fetch_page(db.bp, db.dm, rp);
     if !fok { return err_msg(""), false; }
@@ -2410,6 +2493,10 @@ fn try_fast_pk_update(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     let npage, nslot, hok = insert_row_heap(db, ti, tup[0..tup.len]);
     if !hok { return err_msg("failed to insert updated tuple"), true; }
     btree::insert(db.bp, db.dm, db.cat.tables[ti].index_root_page, row.row_id, npage, nslot);
+    let scol_fu = db.cat.tables[ti].sec_idx_col;
+    if db.cat.tables[ti].sec_idx_root_page != 0 && scol_fu >= 0 && scol_fu < row.val_count && row.values[scol_fu].kind == sql_ast::VAL_INT {
+        btree::insert(db.bp, db.dm, db.cat.tables[ti].sec_idx_root_page, row.values[scol_fu].int_val, npage, nslot);
+    }
     tx::push_undo(db.tm, tx::UndoEntry {
         kind: tx::UNDO_UPDATE,
         tbl_idx: ti,
@@ -2686,6 +2773,20 @@ fn try_pg_compat(db: Database&, sql: const u8[:]) -> QueryResult, bool {
                 r.values[0] = v0; r.values[1] = v1; r.values[2] = v2; r.values[3] = v3;
                 r.val_count = 4;
                 res.rows.push(r);
+                if db.cat.tables[i].sec_idx_root_page != 0 && db.cat.tables[i].sec_idx_col >= 0 {
+                    var sr = empty_row(i);
+                    var sv0 = sql_ast::empty_value(); sv0.kind = sql_ast::VAL_TEXT;
+                    sv0.text_len = catalog::copy_name(sv0.text[0..sql_ast::MAX_TEXT], db.cat.tables[i].name[0..db.cat.tables[i].name_len]);
+                    var sv1 = sql_ast::empty_value(); sv1.kind = sql_ast::VAL_TEXT;
+                    sv1.text_len = catalog::copy_name(sv1.text[0..sql_ast::MAX_TEXT], db.cat.tables[i].sec_idx_name[0..db.cat.tables[i].sec_idx_name_len]);
+                    var sv2 = sql_ast::empty_value(); sv2.kind = sql_ast::VAL_TEXT;
+                    let lbl = if db.cat.tables[i].sec_idx_unique { "unique btree (300-way)" } else { "btree (300-way)" };
+                    sv2.text_len = catalog::copy_name(sv2.text[0..sql_ast::MAX_TEXT], lbl);
+                    var sv3 = sql_ast::int_value(db.cat.tables[i].sec_idx_root_page as! i64);
+                    sr.values[0] = sv0; sr.values[1] = sv1; sr.values[2] = sv2; sr.values[3] = sv3;
+                    sr.val_count = 4;
+                    res.rows.push(sr);
+                }
             }
             res.affected = res.rows.len;
             return res, true;
@@ -2803,6 +2904,20 @@ fn try_pg_compat(db: Database&, sql: const u8[:]) -> QueryResult, bool {
                 r.values[0] = v0; r.values[1] = v1; r.values[2] = v2; r.values[3] = v3;
                 r.val_count = 4;
                 res.rows.push(r);
+                if db.cat.tables[i].sec_idx_root_page != 0 && db.cat.tables[i].sec_idx_col >= 0 {
+                    var sr = empty_row(i);
+                    var sv0 = sql_ast::empty_value(); sv0.kind = sql_ast::VAL_TEXT;
+                    sv0.text_len = catalog::copy_name(sv0.text[0..sql_ast::MAX_TEXT], db.cat.tables[i].name[0..db.cat.tables[i].name_len]);
+                    var sv1 = sql_ast::empty_value(); sv1.kind = sql_ast::VAL_TEXT;
+                    sv1.text_len = catalog::copy_name(sv1.text[0..sql_ast::MAX_TEXT], db.cat.tables[i].sec_idx_name[0..db.cat.tables[i].sec_idx_name_len]);
+                    var sv2 = sql_ast::empty_value(); sv2.kind = sql_ast::VAL_TEXT;
+                    let lbl = if db.cat.tables[i].sec_idx_unique { "unique btree (300-way)" } else { "btree (300-way)" };
+                    sv2.text_len = catalog::copy_name(sv2.text[0..sql_ast::MAX_TEXT], lbl);
+                    var sv3 = sql_ast::int_value(db.cat.tables[i].sec_idx_root_page as! i64);
+                    sr.values[0] = sv0; sr.values[1] = sv1; sr.values[2] = sv2; sr.values[3] = sv3;
+                    sr.val_count = 4;
+                    res.rows.push(sr);
+                }
             }
             res.affected = res.rows.len;
             return res, true;
@@ -2869,6 +2984,131 @@ fn try_pg_compat(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     return err_msg(""), false;
 }
 
+// Persistent secondary B+Tree index DDL:
+//   CREATE [UNIQUE] INDEX [IF NOT EXISTS] <idx_name> ON <table> (<int_col>);
+//   DROP INDEX [IF EXISTS] <idx_name>;
+fn try_exec_index_ddl(db: Database&, sql: const u8[:]) -> QueryResult, bool {
+    var pos: i64 = 0;
+    if fp_eat_kw(sql, pos, "CREATE") {
+        var is_unique = false;
+        if fp_eat_kw(sql, pos, "UNIQUE") { is_unique = true; }
+        if !fp_eat_kw(sql, pos, "INDEX") { return err_msg(""), false; }
+        if db.tm.active {
+            return err_msg("CREATE INDEX cannot run inside a transaction block"), true;
+        }
+        var if_ne = false;
+        if fp_eat_kw(sql, pos, "IF") {
+            if !fp_eat_kw(sql, pos, "NOT") || !fp_eat_kw(sql, pos, "EXISTS") {
+                return err_msg("expected NOT EXISTS after IF"), true;
+            }
+            if_ne = true;
+        }
+        let i0, i1, iok = fp_read_ident(sql, pos);
+        if !iok { return err_msg("expected index name"), true; }
+        let idx_name = sql[i0..i1];
+        if !fp_eat_kw(sql, pos, "ON") { return err_msg("expected ON after index name"), true; }
+        let t0, t1, tok = fp_read_ident(sql, pos);
+        if !tok { return err_msg("expected table name after ON"), true; }
+        let ti = catalog::find_table(db.cat, sql[t0..t1]);
+        if ti < 0 { return err_msg("table not found"), true; }
+        fp_skip_ws(sql, pos);
+        if pos >= sql.len || sql[pos] != '(' { return err_msg("expected '(' before indexed column"), true; }
+        pos = pos + 1;
+        let c0, c1, cok = fp_read_ident(sql, pos);
+        if !cok { return err_msg("expected column name inside index definition"), true; }
+        let ci = catalog::find_column(db.cat.tables[ti], sql[c0..c1]);
+        if ci < 0 { return err_msg("column not found"), true; }
+        if db.cat.tables[ti].columns[ci].col_type != catalog::COL_INT {
+            return err_msg("secondary B+Tree index currently requires an INT column"), true;
+        }
+        fp_skip_ws(sql, pos);
+        if pos >= sql.len || sql[pos] != ')' { return err_msg("expected ')' after indexed column"), true; }
+        pos = pos + 1;
+
+        if db.cat.tables[ti].sec_idx_root_page != 0 {
+            if if_ne && catalog::str_eq(db.cat.tables[ti].sec_idx_name[0..db.cat.tables[ti].sec_idx_name_len], idx_name) {
+                return ok_msg("CREATE INDEX", 0), true;
+            }
+            return err_msg("table already has a secondary index (DROP INDEX first)"), true;
+        }
+
+        let live_rows = load_table_rows(db, ti);
+        if is_unique {
+            for a in live_rows.len {
+                if live_rows[a].values[ci].kind != sql_ast::VAL_INT { continue; }
+                for b in a + 1..live_rows.len {
+                    if live_rows[b].values[ci].kind == sql_ast::VAL_INT && live_rows[a].values[ci].int_val == live_rows[b].values[ci].int_val {
+                        return err_msg("cannot create UNIQUE INDEX: duplicate values exist"), true;
+                    }
+                }
+            }
+        }
+        let sec_root, srok = btree::create_tree(db.bp, db.dm);
+        if !srok { return err_msg("failed to allocate secondary B+Tree root page"), true; }
+
+        var keys: i64[>..] = [];
+        var pages: u64[>..] = [];
+        var slots: u64[>..] = [];
+        btree::scan_range(db.bp, db.dm, db.cat.tables[ti].index_root_page, 0, 0x7FFFFFFFFFFFFFFF, keys, pages, slots);
+        var built = sec_root;
+        for k in keys.len {
+            let hf, hok = buffer::fetch_page(db.bp, db.dm, pages[k]);
+            if !hok { continue; }
+            let raw, rok = page::get_tuple(buffer::frame_slice(db.bp, hf), slots[k] as i64);
+            var ins_ok = false;
+            var iv: i64 = 0;
+            if rok {
+                let row, dok = decode_tuple(raw, db.cat.tables[ti]);
+                if dok && ci < row.val_count && row.values[ci].kind == sql_ast::VAL_INT {
+                    iv = row.values[ci].int_val;
+                    ins_ok = true;
+                }
+            }
+            buffer::unpin_page(db.bp, hf, false);
+            if ins_ok {
+                btree::insert(db.bp, db.dm, built, iv, pages[k], slots[k]);
+            }
+        }
+        db.cat.tables[ti].sec_idx_name_len = catalog::copy_name(db.cat.tables[ti].sec_idx_name[0..64], idx_name);
+        db.cat.tables[ti].sec_idx_col = ci;
+        db.cat.tables[ti].sec_idx_root_page = built;
+        db.cat.tables[ti].sec_idx_unique = is_unique;
+        catalog::save(db.cat, db.bp, db.dm);
+        buffer::flush_all(db.bp, db.dm);
+        return ok_msg("CREATE INDEX", 0), true;
+    }
+    pos = 0;
+    if fp_eat_kw(sql, pos, "DROP") {
+        if !fp_eat_kw(sql, pos, "INDEX") { return err_msg(""), false; }
+        if db.tm.active {
+            return err_msg("DROP INDEX cannot run inside a transaction block"), true;
+        }
+        var if_ex = false;
+        if fp_eat_kw(sql, pos, "IF") {
+            if !fp_eat_kw(sql, pos, "EXISTS") { return err_msg("expected EXISTS after IF"), true; }
+            if_ex = true;
+        }
+        let i0, i1, iok = fp_read_ident(sql, pos);
+        if !iok { return err_msg("expected index name"), true; }
+        let idx_name = sql[i0..i1];
+        for ti in db.cat.table_count {
+            if db.cat.tables[ti].dropped { continue; }
+            if db.cat.tables[ti].sec_idx_root_page != 0 && catalog::str_eq(db.cat.tables[ti].sec_idx_name[0..db.cat.tables[ti].sec_idx_name_len], idx_name) {
+                db.cat.tables[ti].sec_idx_name_len = 0;
+                db.cat.tables[ti].sec_idx_col = -1;
+                db.cat.tables[ti].sec_idx_root_page = 0;
+                db.cat.tables[ti].sec_idx_unique = false;
+                catalog::save(db.cat, db.bp, db.dm);
+                buffer::flush_all(db.bp, db.dm);
+                return ok_msg("DROP INDEX", 0), true;
+            }
+        }
+        if if_ex { return ok_msg("DROP INDEX", 0), true; }
+        return err_msg("index not found"), true;
+    }
+    return err_msg(""), false;
+}
+
 fn execute_sql(db: Database&, sql: const u8[:]) -> QueryResult {
     if sql.len >= 4 {
         let c0 = sql[0];
@@ -2879,6 +3119,9 @@ fn execute_sql(db: Database&, sql: const u8[:]) -> QueryResult {
             if ahit { return ra; }
             let rc, chit = try_pg_compat(db, sql);
             if chit { return rc; }
+        } else if c0 == 'C' || c0 == 'c' {
+            let rx, xhit = try_exec_index_ddl(db, sql);
+            if xhit { return rx; }
         } else if c0 == 'I' || c0 == 'i' {
             let r, hit = try_fast_insert(db, sql);
             if hit { return r; }
@@ -2886,6 +3129,8 @@ fn execute_sql(db: Database&, sql: const u8[:]) -> QueryResult {
             let r, hit = try_fast_pk_update(db, sql);
             if hit { return r; }
         } else if c0 == 'D' || c0 == 'd' {
+            let rx, xhit = try_exec_index_ddl(db, sql);
+            if xhit { return rx; }
             let rc, chit = try_pg_compat(db, sql);
             if chit { return rc; }
             let r, hit = try_fast_pk_delete(db, sql);

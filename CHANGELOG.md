@@ -4,6 +4,9 @@ All notable changes to **LlamaDB** are documented in this file.
 
 ## [Unreleased] (on top of v0.1.1.0)
 ### Added
+- **Persistent secondary 300-way B+Tree index (`CREATE [UNIQUE] INDEX [IF NOT EXISTS] ... ON <table> (<int_col>);` & `DROP INDEX [IF EXISTS]`):**
+  - Backward-compatible `"SEC1"` catalog serialization (`catalog.goose`), guarded outside active `BEGIN` transactions.
+  - Automatically maintained on `INSERT`, `UPDATE`, `TRUNCATE`, and rebuilt on `VACUUM`; displayed in `SHOW INDEXES;`; used automatically for O(log N) lookups in `SELECT ... WHERE <indexed_col> = <int>` with full MVCC snapshot visibility.
 - **Native IEEE-754 `FLOAT64` data type end-to-end (`FLOAT`, `FLOAT8`, `DOUBLE`, `REAL`, `NUMERIC`, `DECIMAL`):**
   - 8-byte binary IEEE-754 LE encoding on disk (`pal_f64_to_u64`/`pal_u64_to_f64` bitcast helpers in `pal/io`).
   - Lexer `TOK_FLOAT` literals (incl. negative decimals), AST `VAL_FLOAT`, `INT`→`FLOAT` coercion on `INSERT`, cross-type `INT`/`FLOAT` comparison, `SUM`/`AVG`/`MIN`/`MAX` float aggregates, `DUMP;` export, CLI display, Extended Query `Bind` support, and PostgreSQL Wire v3 `OID_FLOAT8` (`701`).
