@@ -37,19 +37,27 @@ fn main() {
     let argv = args();
     if argv.len < 2 {
         print("LlamaDB v0.0.1.0 — llamad TCP server (PostgreSQL Wire Protocol v3)");
-        print("Usage: llamad <db_path> [port] [--bind-all]");
+        print("Usage: llamad <db_path> [port] [--bind-all] [--password <secret>]");
         return;
     }
     let db_path = argv[1];
     var port: i32 = 5432;
     var bind_all: i32 = 0;
-    if argv.len >= 3 {
-        let p, pok = parse_port(argv[2]);
-        if !pok { abort("invalid port number (expected 1..65535)"); }
-        port = p;
-    }
-    if argv.len >= 4 && catalog::str_eq(argv[3], "--bind-all") {
-        bind_all = 1;
+    var password: u8[>..] = [];
+    var ai: i64 = 2;
+    while ai < argv.len {
+        if catalog::str_eq(argv[ai], "--bind-all") {
+            bind_all = 1;
+        } else if catalog::str_eq(argv[ai], "--password") && ai + 1 < argv.len {
+            ai = ai + 1;
+            password.clear();
+            password.append(argv[ai]);
+        } else {
+            let p, pok = parse_port(argv[ai]);
+            if !pok { abort("invalid port number or unknown flag"); }
+            port = p;
+        }
+        ai = ai + 1;
     }
 
     var db, ok = sql_exec::open_db(db_path);
@@ -62,7 +70,8 @@ fn main() {
     }
 
     let host = if bind_all != 0 { "0.0.0.0" } else { "127.0.0.1" };
-    print("LlamaDB v0.0.1.0 server listening on ", host, ":", port, " (PG Wire Protocol v3)");
+    let auth_mode = if password.len > 0 { "password" } else { "trust" };
+    print("LlamaDB v0.0.1.0 server listening on ", host, ":", port, " (PG Wire v3, auth=", auth_mode, ")");
     print("Database file: ", db_path);
     flush_stdout();
 
@@ -70,7 +79,7 @@ fn main() {
     while true {
         let cfd = pal_net::tcp_accept(lfd);
         if cfd < 0 { break; }
-        pgwire::serve_client(db, cfd, conn_id);
+        pgwire::serve_client(db, cfd, conn_id, password[0..password.len]);
         conn_id = conn_id + 1;
     }
 

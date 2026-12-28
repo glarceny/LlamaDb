@@ -44,7 +44,9 @@ fn print_result(res: const sql_exec::QueryResult&) {
         for c in res.rows[r].val_count {
             if c > 0 { line.append(" | "); }
             let v = res.rows[r].values[c];
-            if v.kind == sql_ast::VAL_INT {
+            if v.kind == sql_ast::VAL_NULL {
+                line.append("NULL");
+            } else if v.kind == sql_ast::VAL_INT {
                 format(line, v.int_val);
             } else if v.kind == sql_ast::VAL_BOOL {
                 line.append(if v.bool_val { "true" } else { "false" });
@@ -82,6 +84,11 @@ fn run_dot_command(db: sql_exec::Database&, cmd: const u8[:]) -> bool {
             for c in t.col_count {
                 if c > 0 { line.append(", "); }
                 format(line, t.columns[c].name[0..t.columns[c].name_len], " ", catalog::type_name(t.columns[c].col_type));
+                if (t.columns[c].flags & catalog::FLAG_PRIMARY_KEY) != 0 { line.append(" PRIMARY KEY"); }
+                else {
+                    if (t.columns[c].flags & catalog::FLAG_UNIQUE) != 0 { line.append(" UNIQUE"); }
+                    if (t.columns[c].flags & catalog::FLAG_NOT_NULL) != 0 { line.append(" NOT NULL"); }
+                }
             }
             format(line, ")  [btree_root=", t.index_root_page, ", next_row_id=", t.next_row_id, "]");
             print(line);

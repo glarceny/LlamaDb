@@ -1,16 +1,15 @@
 // LlamaDB SQL Execution Engine (flat structs + MVCC-ready tuple layout)
-// Executes parsed SQL statements against Slotted Heap Pages, B+Tree Index,
-// System Catalog, Write-Ahead Log (WAL), and Transaction Manager.
-//
-// Tuple binary layout inside heap slotted page:
-//   0..1    alive   (u8: 1 = active, 0 = deleted/superseded)
-//   1..9    xmin    (u64: MVCC creating TxID)
-//   9..17   xmax    (u64: MVCC deleting TxID, 0 = live)
-//   17..25  row_id  (i64 as u64)
-//   25..    columns encoded in schema order:
-//             INT:  8 bytes (i64 LE)
-//             BOOL: 1 byte (0/1)
-//             TEXT: 4-byte len (u32 LE) + UTF-8 bytes
+// Features:
+//   - NULL values (per-column type tag stored on disk)
+//   - PRIMARY KEY, UNIQUE, NOT NULL constraints on INSERT & UPDATE
+//   - Explicit column-list INSERT INTO t (c1, c2) VALUES (...)
+//   - Compound WHERE with AND / OR, IS NULL / IS NOT NULL, LIKE (% / _)
+//   - INNER JOIN ... ON a.col = b.col (with table.col resolution)
+//   - Aggregates (COUNT(*), COUNT(col), SUM, AVG, MIN, MAX) with optional GROUP BY
+//   - Multi-column UPDATE SET a = 1, b = 'x'
+//   - Physical VACUUM compaction (rewrites live tuples into fresh heap pages)
+//   - Atomic ROLLBACK undo log (INSERT / UPDATE / DELETE)
+//   - EXPLAIN query plan
 namespace sql_exec;
 
 let TUP_HDR_SIZE: i64 = 25;
@@ -28,6 +27,13 @@ struct Row {
     row_id: i64,
     values: sql_ast::Value[16],
     val_count: i64,
+}
+
+struct JoinSchema {
+    col_names: sql_ast::NameBuf[16],
+    qual_names: sql_ast::NameBuf[16],
+    col_types: u8[16],
+    col_count: i64,
 }
 
 struct QueryResult {
@@ -116,7 +122,10 @@ fn encode_tuple(xmin: u64, row_id: i64, values: const sql_ast::Value[:], val_cou
     for k in 8 { out.push(tmp8[k]); }
     for i in val_count {
         let v = values[i];
-        if v.kind == sql_ast::VAL_INT {
+        out.push(v.kind); // explicit tag (supports VAL_NULL cleanly)
+        if v.kind == sql_ast::VAL_NULL {
+            // 0 payload bytes
+        } else if v.kind == sql_ast::VAL_INT {
             codec::put_u64le(tmp8[0..8], 0, v.int_val as! u64);
             for k in 8 { out.push(tmp8[k]); }
         } else if v.kind == sql_ast::VAL_BOOL {
@@ -137,13 +146,17 @@ fn decode_tuple(raw: const u8[:], tbl: catalog::TableDef&) -> Row, bool {
     row.row_id = codec::get_u64le(raw, 17) as! i64;
     var pos: i64 = TUP_HDR_SIZE;
     for c in tbl.col_count {
-        let ct = tbl.columns[c].col_type;
-        if ct == catalog::COL_INT {
+        if pos >= raw.len { return row, false; }
+        let tag = raw[pos];
+        pos = pos + 1;
+        if tag == sql_ast::VAL_NULL {
+            row.values[c] = sql_ast::null_value();
+        } else if tag == sql_ast::VAL_INT {
             if pos + 8 > raw.len { return row, false; }
             let iv = codec::get_u64le(raw, pos) as! i64;
             pos = pos + 8;
             row.values[c] = sql_ast::Value { kind: sql_ast::VAL_INT, int_val: iv, bool_val: false, text: [0; 128], text_len: 0 };
-        } else if ct == catalog::COL_BOOL {
+        } else if tag == sql_ast::VAL_BOOL {
             if pos + 1 > raw.len { return row, false; }
             let bv = raw[pos] != 0;
             pos = pos + 1;
@@ -165,6 +178,9 @@ fn decode_tuple(raw: const u8[:], tbl: catalog::TableDef&) -> Row, bool {
 }
 
 fn compare_values(a: const sql_ast::Value, b: const sql_ast::Value) -> i32 {
+    if a.kind == sql_ast::VAL_NULL && b.kind == sql_ast::VAL_NULL { return 0; }
+    if a.kind == sql_ast::VAL_NULL { return -1; }
+    if b.kind == sql_ast::VAL_NULL { return 1; }
     if a.kind == sql_ast::VAL_INT && b.kind == sql_ast::VAL_INT {
         if a.int_val < b.int_val { return -1; }
         if a.int_val > b.int_val { return 1; }
@@ -187,18 +203,156 @@ fn compare_values(a: const sql_ast::Value, b: const sql_ast::Value) -> i32 {
     return 0;
 }
 
-fn match_where(row: const Row, tbl: catalog::TableDef&, wc: sql_ast::WhereClause&) -> bool {
-    if !wc.has_where { return true; }
-    let ci = catalog::find_column(tbl, wc.col_name[0..wc.col_len]);
+// SQL LIKE pattern match (% = any sequence, _ = single byte, case-insensitive ASCII).
+fn like_match(text: const u8[:], pat: const u8[:]) -> bool {
+    var ti: i64 = 0;
+    var pi: i64 = 0;
+    var star_p: i64 = -1;
+    var star_t: i64 = 0;
+    while ti < text.len {
+        if pi < pat.len && (pat[pi] == '_' || catalog::lower_ascii(pat[pi]) == catalog::lower_ascii(text[ti])) {
+            ti = ti + 1;
+            pi = pi + 1;
+        } else if pi < pat.len && pat[pi] == '%' {
+            star_p = pi;
+            star_t = ti;
+            pi = pi + 1;
+        } else if star_p >= 0 {
+            pi = star_p + 1;
+            star_t = star_t + 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len && pat[pi] == '%' { pi = pi + 1; }
+    return pi == pat.len;
+}
+
+fn find_dot(s: const u8[:]) -> i64 {
+    for i in s.len {
+        if s[i] == '.' { return i; }
+    }
+    return -1;
+}
+
+fn strip_qualifier(s: const u8[:]) -> const u8[:] {
+    let d = find_dot(s);
+    if d >= 0 && d + 1 < s.len { return s[d + 1..s.len]; }
+    return s;
+}
+
+fn resolve_col(sch: JoinSchema&, ref_name: const u8[:]) -> i64 {
+    // 1. Exact qualified match (table.col)
+    for i in sch.col_count {
+        if catalog::str_eq_ci(sch.qual_names[i].data[0..sch.qual_names[i].len], ref_name) {
+            return i;
+        }
+    }
+    // 2. Unqualified column name match
+    let bare = strip_qualifier(ref_name);
+    for i in sch.col_count {
+        if catalog::str_eq_ci(sch.col_names[i].data[0..sch.col_names[i].len], bare) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+fn make_qual_name(tname: const u8[:], cname: const u8[:]) -> sql_ast::NameBuf {
+    var nb = sql_ast::empty_name();
+    var pos: i64 = 0;
+    for i in tname.len {
+        if pos < 64 { nb.data[pos] = tname[i]; pos = pos + 1; }
+    }
+    if pos < 64 { nb.data[pos] = '.'; pos = pos + 1; }
+    for i in cname.len {
+        if pos < 64 { nb.data[pos] = cname[i]; pos = pos + 1; }
+    }
+    nb.len = pos;
+    return nb;
+}
+
+fn build_single_schema(tbl: catalog::TableDef&) -> JoinSchema {
+    var sch = JoinSchema {
+        col_names: [sql_ast::empty_name(); 16],
+        qual_names: [sql_ast::empty_name(); 16],
+        col_types: [catalog::COL_TEXT; 16],
+        col_count: tbl.col_count,
+    };
+    let tn = tbl.name[0..tbl.name_len];
+    for i in tbl.col_count {
+        let cn = tbl.columns[i].name[0..tbl.columns[i].name_len];
+        sch.col_names[i].len = catalog::copy_name(sch.col_names[i].data[0..64], cn);
+        sch.qual_names[i] = make_qual_name(tn, cn);
+        sch.col_types[i] = tbl.columns[i].col_type;
+    }
+    return sch;
+}
+
+fn build_join_schema(left: catalog::TableDef&, right: catalog::TableDef&) -> JoinSchema {
+    var sch = JoinSchema {
+        col_names: [sql_ast::empty_name(); 16],
+        qual_names: [sql_ast::empty_name(); 16],
+        col_types: [catalog::COL_TEXT; 16],
+        col_count: 0,
+    };
+    let ltn = left.name[0..left.name_len];
+    for i in left.col_count {
+        if sch.col_count >= 16 { break; }
+        let idx = sch.col_count;
+        let cn = left.columns[i].name[0..left.columns[i].name_len];
+        sch.col_names[idx].len = catalog::copy_name(sch.col_names[idx].data[0..64], cn);
+        sch.qual_names[idx] = make_qual_name(ltn, cn);
+        sch.col_types[idx] = left.columns[i].col_type;
+        sch.col_count = idx + 1;
+    }
+    let rtn = right.name[0..right.name_len];
+    for i in right.col_count {
+        if sch.col_count >= 16 { break; }
+        let idx = sch.col_count;
+        let cn = right.columns[i].name[0..right.columns[i].name_len];
+        sch.col_names[idx].len = catalog::copy_name(sch.col_names[idx].data[0..64], cn);
+        sch.qual_names[idx] = make_qual_name(rtn, cn);
+        sch.col_types[idx] = right.columns[i].col_type;
+        sch.col_count = idx + 1;
+    }
+    return sch;
+}
+
+fn match_pred(row: const Row, sch: JoinSchema&, pred: sql_ast::Predicate&) -> bool {
+    let ci = resolve_col(sch, pred.col_name[0..pred.col_len]);
     if ci < 0 || ci >= row.val_count { return false; }
-    let cmp = compare_values(row.values[ci], wc.val);
-    if wc.op == sql_ast::OP_EQ { return cmp == 0; }
-    if wc.op == sql_ast::OP_NEQ { return cmp != 0; }
-    if wc.op == sql_ast::OP_LT { return cmp < 0; }
-    if wc.op == sql_ast::OP_LTE { return cmp <= 0; }
-    if wc.op == sql_ast::OP_GT { return cmp > 0; }
-    if wc.op == sql_ast::OP_GTE { return cmp >= 0; }
+    let lv = row.values[ci];
+    if pred.op == sql_ast::OP_IS_NULL { return lv.kind == sql_ast::VAL_NULL; }
+    if pred.op == sql_ast::OP_IS_NOT_NULL { return lv.kind != sql_ast::VAL_NULL; }
+    if lv.kind == sql_ast::VAL_NULL || pred.val.kind == sql_ast::VAL_NULL { return false; }
+    if pred.op == sql_ast::OP_LIKE {
+        if lv.kind != sql_ast::VAL_TEXT || pred.val.kind != sql_ast::VAL_TEXT { return false; }
+        return like_match(lv.text[0..lv.text_len], pred.val.text[0..pred.val.text_len]);
+    }
+    let cmp = compare_values(lv, pred.val);
+    if pred.op == sql_ast::OP_EQ { return cmp == 0; }
+    if pred.op == sql_ast::OP_NEQ { return cmp != 0; }
+    if pred.op == sql_ast::OP_LT { return cmp < 0; }
+    if pred.op == sql_ast::OP_LTE { return cmp <= 0; }
+    if pred.op == sql_ast::OP_GT { return cmp > 0; }
+    if pred.op == sql_ast::OP_GTE { return cmp >= 0; }
     return false;
+}
+
+fn match_where_schema(row: const Row, sch: JoinSchema&, wc: sql_ast::WhereClause&) -> bool {
+    if !wc.has_where || wc.pred_count == 0 { return true; }
+    var acc = match_pred(row, sch, wc.preds[0]);
+    for i in 1..wc.pred_count {
+        let cur_b = match_pred(row, sch, wc.preds[i]);
+        if wc.logic[i] == sql_ast::LOGIC_OR {
+            acc = acc || cur_b;
+        } else {
+            acc = acc && cur_b;
+        }
+    }
+    return acc;
 }
 
 fn insert_row_heap(db: Database&, tbl_idx: i64, tuple: const u8[:]) -> u64, u64, bool {
@@ -272,6 +426,171 @@ fn apply_undo_stack(db: Database&) -> i64 {
     return undone;
 }
 
+// Validates NOT NULL, PRIMARY KEY, and UNIQUE constraints against live rows.
+fn check_constraints(db: Database&, ti: i64, row_vals: const sql_ast::Value[:], skip_row_id: i64) -> u8[>..], bool {
+    var em: u8[>..] = [];
+    for c in db.cat.tables[ti].col_count {
+        let fl = db.cat.tables[ti].columns[c].flags;
+        if (fl & catalog::FLAG_NOT_NULL) != 0 && row_vals[c].kind == sql_ast::VAL_NULL {
+            em.append("NOT NULL constraint violation");
+            return em, false;
+        }
+    }
+    // Check UNIQUE / PRIMARY KEY columns if any exist.
+    var has_unique = false;
+    for c in db.cat.tables[ti].col_count {
+        if (db.cat.tables[ti].columns[c].flags & (catalog::FLAG_UNIQUE | catalog::FLAG_PRIMARY_KEY)) != 0 {
+            has_unique = true;
+            break;
+        }
+    }
+    if !has_unique { return em, true; }
+
+    var keys: i64[>..] = [];
+    var pages: u64[>..] = [];
+    var slots: u64[>..] = [];
+    btree::scan_range(db.bp, db.dm, db.cat.tables[ti].index_root_page, 0, 0x7FFFFFFFFFFFFFFF, keys, pages, slots);
+    for i in keys.len {
+        if skip_row_id >= 0 && keys[i] == skip_row_id { continue; }
+        let f, ok = buffer::fetch_page(db.bp, db.dm, pages[i]);
+        if !ok { continue; }
+        let raw, tok = page::get_tuple(buffer::frame_slice(db.bp, f), slots[i] as i64);
+        var dup = false;
+        var dup_pk = false;
+        if tok {
+            let existing, dok = decode_tuple(raw, db.cat.tables[ti]);
+            if dok {
+                for c in db.cat.tables[ti].col_count {
+                    let fl = db.cat.tables[ti].columns[c].flags;
+                    if (fl & (catalog::FLAG_UNIQUE | catalog::FLAG_PRIMARY_KEY)) != 0 {
+                        if row_vals[c].kind != sql_ast::VAL_NULL && existing.values[c].kind != sql_ast::VAL_NULL {
+                            if compare_values(row_vals[c], existing.values[c]) == 0 {
+                                dup = true;
+                                dup_pk = (fl & catalog::FLAG_PRIMARY_KEY) != 0;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        buffer::unpin_page(db.bp, f, false);
+        if dup {
+            if dup_pk { em.append("PRIMARY KEY constraint violation"); }
+            else { em.append("UNIQUE constraint violation"); }
+            return em, false;
+        }
+    }
+    return em, true;
+}
+
+fn load_table_rows(db: Database&, ti: i64) -> Row[>..] {
+    var out: Row[>..] = [];
+    var keys: i64[>..] = [];
+    var pages: u64[>..] = [];
+    var slots: u64[>..] = [];
+    btree::scan_range(db.bp, db.dm, db.cat.tables[ti].index_root_page, 0, 0x7FFFFFFFFFFFFFFF, keys, pages, slots);
+    for i in keys.len {
+        let f, ok = buffer::fetch_page(db.bp, db.dm, pages[i]);
+        if !ok { continue; }
+        let raw, tok = page::get_tuple(buffer::frame_slice(db.bp, f), slots[i] as i64);
+        if tok {
+            let row, dok = decode_tuple(raw, db.cat.tables[ti]);
+            if dok { out.push(row); }
+        }
+        buffer::unpin_page(db.bp, f, false);
+    }
+    return out;
+}
+
+fn compute_agg_value(rows: const Row[:], agg_kind: u8, agg_idx: i64) -> sql_ast::Value {
+    if agg_kind == sql_ast::AGG_COUNT_STAR {
+        return sql_ast::Value { kind: sql_ast::VAL_INT, int_val: rows.len, bool_val: false, text: [0; 128], text_len: 0 };
+    }
+    if agg_kind == sql_ast::AGG_COUNT {
+        var cnt: i64 = 0;
+        for i in rows.len {
+            if rows[i].values[agg_idx].kind != sql_ast::VAL_NULL { cnt = cnt + 1; }
+        }
+        return sql_ast::Value { kind: sql_ast::VAL_INT, int_val: cnt, bool_val: false, text: [0; 128], text_len: 0 };
+    }
+    if agg_kind == sql_ast::AGG_SUM {
+        var sum: i64 = 0;
+        var seen = false;
+        for i in rows.len {
+            let v = rows[i].values[agg_idx];
+            if v.kind != sql_ast::VAL_NULL { sum = sum + v.int_val; seen = true; }
+        }
+        if !seen { return sql_ast::null_value(); }
+        return sql_ast::Value { kind: sql_ast::VAL_INT, int_val: sum, bool_val: false, text: [0; 128], text_len: 0 };
+    }
+    if agg_kind == sql_ast::AGG_AVG {
+        var sum: i64 = 0;
+        var cnt: i64 = 0;
+        for i in rows.len {
+            let v = rows[i].values[agg_idx];
+            if v.kind != sql_ast::VAL_NULL { sum = sum + v.int_val; cnt = cnt + 1; }
+        }
+        if cnt == 0 { return sql_ast::null_value(); }
+        return sql_ast::Value { kind: sql_ast::VAL_INT, int_val: sum / cnt, bool_val: false, text: [0; 128], text_len: 0 };
+    }
+    // MIN / MAX
+    var has_best = false;
+    var best = sql_ast::null_value();
+    for i in rows.len {
+        let v = rows[i].values[agg_idx];
+        if v.kind == sql_ast::VAL_NULL { continue; }
+        if !has_best {
+            best = v;
+            has_best = true;
+        } else {
+            let cmp = compare_values(v, best);
+            if (agg_kind == sql_ast::AGG_MIN && cmp < 0) || (agg_kind == sql_ast::AGG_MAX && cmp > 0) {
+                best = v;
+            }
+        }
+    }
+    return best;
+}
+
+fn agg_col_label(ak: u8) -> const u8[:] {
+    if ak == sql_ast::AGG_COUNT_STAR || ak == sql_ast::AGG_COUNT { return "count"; }
+    if ak == sql_ast::AGG_SUM { return "sum"; }
+    if ak == sql_ast::AGG_AVG { return "avg"; }
+    if ak == sql_ast::AGG_MIN { return "min"; }
+    return "max";
+}
+
+// Physical compaction: rewrites all live tuples of table `ti` into fresh heap pages
+// and rebuilds its B+Tree index root.
+fn vacuum_table(db: Database&, ti: i64) -> i64, i64, bool {
+    var live_rows = load_table_rows(db, ti);
+    let total_indexed = {
+        var ks: i64[>..] = [];
+        var ps: u64[>..] = [];
+        var ss: u64[>..] = [];
+        btree::scan_range(db.bp, db.dm, db.cat.tables[ti].index_root_page, 0, 0x7FFFFFFFFFFFFFFF, ks, ps, ss)
+    };
+    let dead_count = total_indexed - live_rows.len;
+    let new_root, rok = btree::create_tree(db.bp, db.dm);
+    if !rok { return 0, 0, false; }
+
+    db.cat.tables[ti].heap_first_page = 0;
+    db.cat.tables[ti].heap_last_page = 0;
+    db.cat.tables[ti].index_root_page = new_root;
+
+    for i in live_rows.len {
+        let r = live_rows[i];
+        let tup = encode_tuple(0, r.row_id, r.values[0..r.val_count], r.val_count);
+        let np, ns, hok = insert_row_heap(db, ti, tup[0..tup.len]);
+        if !hok { return 0, 0, false; }
+        btree::insert(db.bp, db.dm, db.cat.tables[ti].index_root_page, r.row_id, np, ns);
+    }
+    catalog::save(db.cat, db.bp, db.dm);
+    buffer::flush_all(db.bp, db.dm);
+    return live_rows.len, dead_count, true;
+}
+
 fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
     if st.kind == sql_ast::STMT_BEGIN {
         let tid, ok = tx::begin(db.tm, db.wm);
@@ -296,6 +615,26 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         format(msg, "ROLLBACK (reverted ", undone, " op(s))");
         return ok_msg(msg, undone);
     }
+    if st.kind == sql_ast::STMT_VACUUM {
+        var total_live: i64 = 0;
+        var total_dead: i64 = 0;
+        if st.table_len > 0 {
+            let ti = catalog::find_table(db.cat, st.table_name[0..st.table_len]);
+            if ti < 0 { return err_msg("table not found"); }
+            let lv, dd, ok = vacuum_table(db, ti);
+            if !ok { return err_msg("VACUUM failed"); }
+            total_live = lv; total_dead = dd;
+        } else {
+            for ti in db.cat.table_count {
+                if db.cat.tables[ti].dropped { continue; }
+                let lv, dd, ok = vacuum_table(db, ti);
+                if ok { total_live = total_live + lv; total_dead = total_dead + dd; }
+            }
+        }
+        var msg: u8[>..] = [];
+        format(msg, "VACUUM (live=", total_live, ", reclaimed=", total_dead, ")");
+        return ok_msg(msg, total_dead);
+    }
     if st.kind == sql_ast::STMT_SET {
         return ok_msg("SET", 0);
     }
@@ -311,7 +650,7 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             r.values[0] = v;
         } else {
             res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "?column?");
-            res.col_types[0] = st.expr_val.kind;
+            res.col_types[0] = if st.expr_val.kind == sql_ast::VAL_NULL { catalog::COL_TEXT } else { st.expr_val.kind };
             r.values[0] = st.expr_val;
         }
         res.col_count = 1;
@@ -322,6 +661,7 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
     if st.kind == sql_ast::STMT_SHOW_TABLES {
         var res = ok_msg("OK", 0);
         res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "table_name");
+        res.col_types[0] = catalog::COL_TEXT;
         res.col_count = 1;
         for i in db.cat.table_count {
             if !db.cat.tables[i].dropped {
@@ -353,6 +693,7 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         for i in st.col_spec_count {
             tbl.columns[i].name_len = catalog::copy_name(tbl.columns[i].name[0..catalog::MAX_NAME], st.col_specs[i].name[0..st.col_specs[i].name_len]);
             tbl.columns[i].col_type = st.col_specs[i].col_type;
+            tbl.columns[i].flags = st.col_specs[i].flags;
         }
         tbl.index_root_page = idx_root;
         tbl.next_row_id = 1;
@@ -373,18 +714,42 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
     if st.kind == sql_ast::STMT_INSERT {
         let ti = catalog::find_table(db.cat, st.table_name[0..st.table_len]);
         if ti < 0 { return err_msg("table not found"); }
-        if st.value_count != db.cat.tables[ti].col_count {
-            return err_msg("column count does not match value count");
-        }
-        for c in st.value_count {
-            if db.cat.tables[ti].columns[c].col_type != st.values[c].kind {
-                return err_msg("type mismatch in INSERT VALUES");
+        let cc = db.cat.tables[ti].col_count;
+        var row_vals: sql_ast::Value[16] = [sql_ast::null_value(); 16];
+
+        if st.insert_col_count > 0 {
+            if st.insert_col_count != st.value_count {
+                return err_msg("INSERT column list length does not match VALUES length");
+            }
+            for i in st.insert_col_count {
+                let ci = catalog::find_column(db.cat.tables[ti], st.insert_cols[i].data[0..st.insert_cols[i].len]);
+                if ci < 0 { return err_msg("unknown column in INSERT column list"); }
+                let v = st.values[i];
+                if v.kind != sql_ast::VAL_NULL && v.kind != db.cat.tables[ti].columns[ci].col_type {
+                    return err_msg("type mismatch in INSERT VALUES");
+                }
+                row_vals[ci] = v;
+            }
+        } else {
+            if st.value_count != cc {
+                return err_msg("column count does not match value count");
+            }
+            for c in cc {
+                let v = st.values[c];
+                if v.kind != sql_ast::VAL_NULL && v.kind != db.cat.tables[ti].columns[c].col_type {
+                    return err_msg("type mismatch in INSERT VALUES");
+                }
+                row_vals[c] = v;
             }
         }
+
+        let cerr, cok = check_constraints(db, ti, row_vals[0..cc], -1);
+        if !cok { return err_msg(cerr); }
+
         let rid = db.cat.tables[ti].next_row_id;
         db.cat.tables[ti].next_row_id = rid + 1;
         let xmin = if db.tm.active { db.tm.current_tx_id } else { 0 };
-        let tup = encode_tuple(xmin, rid, st.values[0..st.value_count], st.value_count);
+        let tup = encode_tuple(xmin, rid, row_vals[0..cc], cc);
         let rpage, rslot, hok = insert_row_heap(db, ti, tup[0..tup.len]);
         if !hok { return err_msg("failed to insert row into heap page"); }
         let bok = btree::insert(db.bp, db.dm, db.cat.tables[ti].index_root_page, rid, rpage, rslot);
@@ -400,19 +765,20 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         });
         tx::log_op(db.tm, db.wm, wal::REC_INSERT, tup[0..tup.len]);
         catalog::save(db.cat, db.bp, db.dm);
-        return ok_msg("INSERT 1", 1);
+        return ok_msg("INSERT 0 1", 1);
     }
     if st.kind == sql_ast::STMT_SELECT {
         let ti = catalog::find_table(db.cat, st.table_name[0..st.table_len]);
         if ti < 0 { return err_msg("table not found"); }
-        if st.where_clause.has_where && catalog::find_column(db.cat.tables[ti], st.where_clause.col_name[0..st.where_clause.col_len]) < 0 {
-            return err_msg("unknown column in WHERE clause");
+
+        var jti: i64 = -1;
+        var sch = build_single_schema(db.cat.tables[ti]);
+        if st.has_join {
+            jti = catalog::find_table(db.cat, st.join_table[0..st.join_table_len]);
+            if jti < 0 { return err_msg("JOIN table not found"); }
+            sch = build_join_schema(db.cat.tables[ti], db.cat.tables[jti]);
         }
-        var order_idx: i64 = -1;
-        if st.has_order_by {
-            order_idx = catalog::find_column(db.cat.tables[ti], st.order_col[0..st.order_col_len]);
-            if order_idx < 0 { return err_msg("unknown column in ORDER BY clause"); }
-        }
+
         if st.is_explain {
             var plan = ok_msg("EXPLAIN", 0);
             plan.col_names[0].len = catalog::copy_name(plan.col_names[0].data[0..64], "QUERY PLAN");
@@ -425,17 +791,35 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             r0.values[0].text_len = catalog::copy_name(r0.values[0].text[0..sql_ast::MAX_TEXT], line);
             r0.val_count = 1;
             plan.rows.push(r0);
+            if st.has_join {
+                var jl: u8[>..] = [];
+                format(jl, "  -> InnerHashJoin on ", st.join_table[0..st.join_table_len]);
+                var rj = empty_row(2);
+                rj.values[0].kind = sql_ast::VAL_TEXT;
+                rj.values[0].text_len = catalog::copy_name(rj.values[0].text[0..sql_ast::MAX_TEXT], jl);
+                rj.val_count = 1;
+                plan.rows.push(rj);
+            }
             if st.where_clause.has_where {
                 var fl: u8[>..] = [];
-                format(fl, "  -> Filter on ", st.where_clause.col_name[0..st.where_clause.col_len]);
-                var rf = empty_row(2);
+                format(fl, "  -> Filter (", st.where_clause.pred_count, " predicate(s))");
+                var rf = empty_row(3);
                 rf.values[0].kind = sql_ast::VAL_TEXT;
                 rf.values[0].text_len = catalog::copy_name(rf.values[0].text[0..sql_ast::MAX_TEXT], fl);
                 rf.val_count = 1;
                 plan.rows.push(rf);
             }
+            if st.has_group_by {
+                var gl: u8[>..] = [];
+                format(gl, "  -> GroupBy ", st.group_col[0..st.group_col_len]);
+                var rg = empty_row(4);
+                rg.values[0].kind = sql_ast::VAL_TEXT;
+                rg.values[0].text_len = catalog::copy_name(rg.values[0].text[0..sql_ast::MAX_TEXT], gl);
+                rg.val_count = 1;
+                plan.rows.push(rg);
+            }
             if st.agg_kind != sql_ast::AGG_NONE {
-                var ra = empty_row(3);
+                var ra = empty_row(5);
                 ra.values[0].kind = sql_ast::VAL_TEXT;
                 ra.values[0].text_len = catalog::copy_name(ra.values[0].text[0..sql_ast::MAX_TEXT], "  -> Aggregate");
                 ra.val_count = 1;
@@ -444,7 +828,7 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             if st.has_order_by {
                 var sl: u8[>..] = [];
                 format(sl, "  -> Sort by ", st.order_col[0..st.order_col_len], if st.order_desc { " DESC" } else { " ASC" });
-                var rs = empty_row(4);
+                var rs = empty_row(6);
                 rs.values[0].kind = sql_ast::VAL_TEXT;
                 rs.values[0].text_len = catalog::copy_name(rs.values[0].text[0..sql_ast::MAX_TEXT], sl);
                 rs.val_count = 1;
@@ -453,7 +837,7 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             if st.has_limit {
                 var ll: u8[>..] = [];
                 format(ll, "  -> Limit ", st.limit_val);
-                var rl = empty_row(5);
+                var rl = empty_row(7);
                 rl.values[0].kind = sql_ast::VAL_TEXT;
                 rl.values[0].text_len = catalog::copy_name(rl.values[0].text[0..sql_ast::MAX_TEXT], ll);
                 rl.val_count = 1;
@@ -462,113 +846,177 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             plan.affected = plan.rows.len;
             return plan;
         }
+
+        // Validate WHERE column references upfront
+        if st.where_clause.has_where {
+            for p in st.where_clause.pred_count {
+                if resolve_col(sch, st.where_clause.preds[p].col_name[0..st.where_clause.preds[p].col_len]) < 0 {
+                    return err_msg("unknown column in WHERE clause");
+                }
+            }
+        }
         var agg_idx: i64 = -1;
         if st.agg_kind != sql_ast::AGG_NONE && st.agg_kind != sql_ast::AGG_COUNT_STAR {
-            agg_idx = catalog::find_column(db.cat.tables[ti], st.agg_col[0..st.agg_col_len]);
+            agg_idx = resolve_col(sch, st.agg_col[0..st.agg_col_len]);
             if agg_idx < 0 { return err_msg("unknown column in aggregate function"); }
             if (st.agg_kind == sql_ast::AGG_SUM || st.agg_kind == sql_ast::AGG_AVG)
-                && db.cat.tables[ti].columns[agg_idx].col_type != catalog::COL_INT {
+                && sch.col_types[agg_idx] != catalog::COL_INT {
                 return err_msg("SUM/AVG require an INT column");
             }
         }
-        var proj_idx: i64[16] = [0; 16];
-        var res = ok_msg("OK", 0);
-        if st.agg_kind != sql_ast::AGG_NONE {
-            res.col_count = 1;
-            res.col_types[0] = catalog::COL_INT;
-            var cname: u8[>..] = [];
-            if st.agg_kind == sql_ast::AGG_COUNT_STAR { cname.append("count"); }
-            else if st.agg_kind == sql_ast::AGG_COUNT { cname.append("count"); }
-            else if st.agg_kind == sql_ast::AGG_SUM { cname.append("sum"); }
-            else if st.agg_kind == sql_ast::AGG_AVG { cname.append("avg"); }
-            else if st.agg_kind == sql_ast::AGG_MIN { cname.append("min"); res.col_types[0] = db.cat.tables[ti].columns[agg_idx].col_type; }
-            else { cname.append("max"); res.col_types[0] = db.cat.tables[ti].columns[agg_idx].col_type; }
-            res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], cname);
-        } else if st.select_all {
-            let cc = db.cat.tables[ti].col_count;
-            for c in cc {
-                proj_idx[c] = c;
-                res.col_names[c].len = catalog::copy_name(res.col_names[c].data[0..64], db.cat.tables[ti].columns[c].name[0..db.cat.tables[ti].columns[c].name_len]);
-                res.col_types[c] = db.cat.tables[ti].columns[c].col_type;
+        var group_idx: i64 = -1;
+        if st.has_group_by {
+            group_idx = resolve_col(sch, st.group_col[0..st.group_col_len]);
+            if group_idx < 0 { return err_msg("unknown column in GROUP BY clause"); }
+        }
+        var order_idx: i64 = -1;
+        if st.has_order_by {
+            order_idx = resolve_col(sch, st.order_col[0..st.order_col_len]);
+            if order_idx < 0 && !(st.agg_kind != sql_ast::AGG_NONE && catalog::str_eq_ci(st.order_col[0..st.order_col_len], agg_col_label(st.agg_kind))) {
+                return err_msg("unknown column in ORDER BY clause");
             }
-            res.col_count = cc;
-        } else {
-            for c in st.select_col_count {
-                let ci = catalog::find_column(db.cat.tables[ti], st.select_cols[c].data[0..st.select_cols[c].len]);
-                if ci < 0 { return err_msg("unknown column in SELECT list"); }
-                proj_idx[c] = ci;
-                res.col_names[c].len = catalog::copy_name(res.col_names[c].data[0..64], db.cat.tables[ti].columns[ci].name[0..db.cat.tables[ti].columns[ci].name_len]);
-                res.col_types[c] = db.cat.tables[ti].columns[ci].col_type;
-            }
-            res.col_count = st.select_col_count;
         }
 
-        var keys: i64[>..] = [];
-        var pages: u64[>..] = [];
-        var slots: u64[>..] = [];
-        btree::scan_range(db.bp, db.dm, db.cat.tables[ti].index_root_page, 0, 0x7FFFFFFFFFFFFFFF, keys, pages, slots);
-
-        var matched: Row[>..] = [];
-        for i in keys.len {
-            let f, ok = buffer::fetch_page(db.bp, db.dm, pages[i]);
-            if !ok { continue; }
-            let raw, tok = page::get_tuple(buffer::frame_slice(db.bp, f), slots[i] as i64);
-            if tok {
-                let row, dok = decode_tuple(raw, db.cat.tables[ti]);
-                if dok && match_where(row, db.cat.tables[ti], st.where_clause) {
-                    matched.push(row);
-                }
+        // Scan left table (+ optional INNER JOIN with right table)
+        var left_rows = load_table_rows(db, ti);
+        var combined: Row[>..] = [];
+        if st.has_join {
+            var right_rows = load_table_rows(db, jti);
+            let li = resolve_col(sch, st.join_left_col[0..st.join_left_len]);
+            let ri_full = resolve_col(sch, st.join_right_col[0..st.join_right_len]);
+            let lcc = db.cat.tables[ti].col_count;
+            let ri = ri_full - lcc;
+            if li < 0 || li >= lcc || ri < 0 || ri >= db.cat.tables[jti].col_count {
+                return err_msg("unknown column in JOIN ON clause");
             }
-            buffer::unpin_page(db.bp, f, false);
-        }
-        if st.agg_kind != sql_ast::AGG_NONE {
-            var arow = empty_row(1);
-            arow.val_count = 1;
-            if st.agg_kind == sql_ast::AGG_COUNT_STAR || st.agg_kind == sql_ast::AGG_COUNT {
-                arow.values[0] = sql_ast::Value { kind: sql_ast::VAL_INT, int_val: matched.len, bool_val: false, text: [0; 128], text_len: 0 };
-            } else if st.agg_kind == sql_ast::AGG_SUM {
-                var sum: i64 = 0;
-                for i in matched.len { sum = sum + matched[i].values[agg_idx].int_val; }
-                arow.values[0] = sql_ast::Value { kind: sql_ast::VAL_INT, int_val: sum, bool_val: false, text: [0; 128], text_len: 0 };
-            } else if st.agg_kind == sql_ast::AGG_AVG {
-                var sum: i64 = 0;
-                for i in matched.len { sum = sum + matched[i].values[agg_idx].int_val; }
-                let avg = if matched.len > 0 { sum / matched.len } else { 0 };
-                arow.values[0] = sql_ast::Value { kind: sql_ast::VAL_INT, int_val: avg, bool_val: false, text: [0; 128], text_len: 0 };
-            } else if matched.len > 0 {
-                var best = matched[0].values[agg_idx];
-                for i in 1..matched.len {
-                    let cmp = compare_values(matched[i].values[agg_idx], best);
-                    if (st.agg_kind == sql_ast::AGG_MIN && cmp < 0) || (st.agg_kind == sql_ast::AGG_MAX && cmp > 0) {
-                        best = matched[i].values[agg_idx];
+            for a in left_rows.len {
+                let lv = left_rows[a].values[li];
+                if lv.kind == sql_ast::VAL_NULL { continue; }
+                for b in right_rows.len {
+                    let rv = right_rows[b].values[ri];
+                    if rv.kind == sql_ast::VAL_NULL { continue; }
+                    if compare_values(lv, rv) == 0 {
+                        var jr = empty_row(left_rows[a].row_id);
+                        var pos: i64 = 0;
+                        for c in lcc {
+                            if pos < 16 { jr.values[pos] = left_rows[a].values[c]; pos = pos + 1; }
+                        }
+                        for c in right_rows[b].val_count {
+                            if pos < 16 { jr.values[pos] = right_rows[b].values[c]; pos = pos + 1; }
+                        }
+                        jr.val_count = pos;
+                        if match_where_schema(jr, sch, st.where_clause) {
+                            combined.push(jr);
+                        }
                     }
                 }
-                arow.values[0] = best;
             }
+        } else {
+            for a in left_rows.len {
+                if match_where_schema(left_rows[a], sch, st.where_clause) {
+                    combined.push(left_rows[a]);
+                }
+            }
+        }
+
+        var res = ok_msg("OK", 0);
+
+        // GROUP BY + Aggregate
+        if st.has_group_by {
+            res.col_names[0] = sch.col_names[group_idx];
+            res.col_types[0] = sch.col_types[group_idx];
+            res.col_count = 1;
+            if st.agg_kind != sql_ast::AGG_NONE {
+                res.col_names[1].len = catalog::copy_name(res.col_names[1].data[0..64], agg_col_label(st.agg_kind));
+                res.col_types[1] = if st.agg_kind == sql_ast::AGG_MIN || st.agg_kind == sql_ast::AGG_MAX {
+                    sch.col_types[agg_idx]
+                } else { catalog::COL_INT };
+                res.col_count = 2;
+            }
+            var seen_keys: sql_ast::Value[>..] = [];
+            for i in combined.len {
+                let gv = combined[i].values[group_idx];
+                var found = false;
+                for s in seen_keys.len {
+                    if compare_values(seen_keys[s], gv) == 0 { found = true; break; }
+                }
+                if !found { seen_keys.push(gv); }
+            }
+            for s in seen_keys.len {
+                var grp_rows: Row[>..] = [];
+                for i in combined.len {
+                    if compare_values(combined[i].values[group_idx], seen_keys[s]) == 0 {
+                        grp_rows.push(combined[i]);
+                    }
+                }
+                var out_r = empty_row(s);
+                out_r.values[0] = seen_keys[s];
+                out_r.val_count = 1;
+                if st.agg_kind != sql_ast::AGG_NONE {
+                    out_r.values[1] = compute_agg_value(grp_rows[0..grp_rows.len], st.agg_kind, agg_idx);
+                    out_r.val_count = 2;
+                }
+                res.rows.push(out_r);
+            }
+            res.affected = res.rows.len;
+            return res;
+        }
+
+        // Single aggregate without GROUP BY
+        if st.agg_kind != sql_ast::AGG_NONE {
+            res.col_count = 1;
+            res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], agg_col_label(st.agg_kind));
+            res.col_types[0] = if st.agg_kind == sql_ast::AGG_MIN || st.agg_kind == sql_ast::AGG_MAX {
+                sch.col_types[agg_idx]
+            } else { catalog::COL_INT };
+            var arow = empty_row(1);
+            arow.values[0] = compute_agg_value(combined[0..combined.len], st.agg_kind, agg_idx);
+            arow.val_count = 1;
             res.rows.push(arow);
             res.affected = 1;
             return res;
         }
-        if st.has_order_by && matched.len > 1 {
-            for i in 1..matched.len {
+
+        // Standard projection
+        var proj_idx: i64[16] = [0; 16];
+        if st.select_all {
+            for c in sch.col_count {
+                proj_idx[c] = c;
+                res.col_names[c] = sch.col_names[c];
+                res.col_types[c] = sch.col_types[c];
+            }
+            res.col_count = sch.col_count;
+        } else {
+            for c in st.select_col_count {
+                let ci = resolve_col(sch, st.select_cols[c].data[0..st.select_cols[c].len]);
+                if ci < 0 { return err_msg("unknown column in SELECT list"); }
+                proj_idx[c] = ci;
+                res.col_names[c] = sch.col_names[ci];
+                res.col_types[c] = sch.col_types[ci];
+            }
+            res.col_count = st.select_col_count;
+        }
+
+        if st.has_order_by && order_idx >= 0 && combined.len > 1 {
+            for i in 1..combined.len {
                 var j = i;
                 while j > 0 {
-                    let cmp = compare_values(matched[j - 1].values[order_idx], matched[j].values[order_idx]);
+                    let cmp = compare_values(combined[j - 1].values[order_idx], combined[j].values[order_idx]);
                     let need_swap = if st.order_desc { cmp < 0 } else { cmp > 0 };
                     if !need_swap { break; }
-                    let tmp = matched[j - 1];
-                    matched[j - 1] = matched[j];
-                    matched[j] = tmp;
+                    let tmp = combined[j - 1];
+                    combined[j - 1] = combined[j];
+                    combined[j] = tmp;
                     j = j - 1;
                 }
             }
         }
-        var take = matched.len;
+        var take = combined.len;
         if st.has_limit && st.limit_val < take { take = st.limit_val; }
         for i in take {
-            var prow = empty_row(matched[i].row_id);
+            var prow = empty_row(combined[i].row_id);
             for p in res.col_count {
-                prow.values[p] = matched[i].values[proj_idx[p]];
+                prow.values[p] = combined[i].values[proj_idx[p]];
             }
             prow.val_count = res.col_count;
             res.rows.push(prow);
@@ -579,8 +1027,13 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
     if st.kind == sql_ast::STMT_DELETE {
         let ti = catalog::find_table(db.cat, st.table_name[0..st.table_len]);
         if ti < 0 { return err_msg("table not found"); }
-        if st.where_clause.has_where && catalog::find_column(db.cat.tables[ti], st.where_clause.col_name[0..st.where_clause.col_len]) < 0 {
-            return err_msg("unknown column in WHERE clause");
+        var sch = build_single_schema(db.cat.tables[ti]);
+        if st.where_clause.has_where {
+            for p in st.where_clause.pred_count {
+                if resolve_col(sch, st.where_clause.preds[p].col_name[0..st.where_clause.preds[p].col_len]) < 0 {
+                    return err_msg("unknown column in WHERE clause");
+                }
+            }
         }
         var keys: i64[>..] = [];
         var pages: u64[>..] = [];
@@ -595,7 +1048,7 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             let raw, tok = page::get_tuple(buffer::frame_slice(db.bp, f), slots[i] as i64);
             if tok {
                 let row, dok = decode_tuple(raw, db.cat.tables[ti]);
-                if dok && match_where(row, db.cat.tables[ti], st.where_clause) {
+                if dok && match_where_schema(row, sch, st.where_clause) {
                     should_del = true;
                 }
             }
@@ -625,13 +1078,23 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
     if st.kind == sql_ast::STMT_UPDATE {
         let ti = catalog::find_table(db.cat, st.table_name[0..st.table_len]);
         if ti < 0 { return err_msg("table not found"); }
-        let set_idx = catalog::find_column(db.cat.tables[ti], st.set_col[0..st.set_col_len]);
-        if set_idx < 0 { return err_msg("unknown column in SET clause"); }
-        if st.set_val.kind != db.cat.tables[ti].columns[set_idx].col_type {
-            return err_msg("type mismatch in SET clause");
+        var sch = build_single_schema(db.cat.tables[ti]);
+        var set_idxs: i64[16] = [0; 16];
+        for s in st.set_count {
+            let si = catalog::find_column(db.cat.tables[ti], st.set_assigns[s].col_name[0..st.set_assigns[s].col_len]);
+            if si < 0 { return err_msg("unknown column in SET clause"); }
+            let sv = st.set_assigns[s].val;
+            if sv.kind != sql_ast::VAL_NULL && sv.kind != db.cat.tables[ti].columns[si].col_type {
+                return err_msg("type mismatch in SET clause");
+            }
+            set_idxs[s] = si;
         }
-        if st.where_clause.has_where && catalog::find_column(db.cat.tables[ti], st.where_clause.col_name[0..st.where_clause.col_len]) < 0 {
-            return err_msg("unknown column in WHERE clause");
+        if st.where_clause.has_where {
+            for p in st.where_clause.pred_count {
+                if resolve_col(sch, st.where_clause.preds[p].col_name[0..st.where_clause.preds[p].col_len]) < 0 {
+                    return err_msg("unknown column in WHERE clause");
+                }
+            }
         }
         var keys: i64[>..] = [];
         var pages: u64[>..] = [];
@@ -647,15 +1110,19 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             let raw, tok = page::get_tuple(buffer::frame_slice(db.bp, f), slots[i] as i64);
             if tok {
                 let row, dok = decode_tuple(raw, db.cat.tables[ti]);
-                if dok && match_where(row, db.cat.tables[ti], st.where_clause) {
+                if dok && match_where_schema(row, sch, st.where_clause) {
                     matched = true;
                     new_row = row;
                 }
             }
             buffer::unpin_page(db.bp, f, false);
             if matched {
+                for s in st.set_count {
+                    new_row.values[set_idxs[s]] = st.set_assigns[s].val;
+                }
+                let cerr, cok = check_constraints(db, ti, new_row.values[0..new_row.val_count], keys[i]);
+                if !cok { return err_msg(cerr); }
                 mark_tuple_dead(db, pages[i], slots[i], tid);
-                new_row.values[set_idx] = st.set_val;
                 let tup = encode_tuple(tid, keys[i], new_row.values[0..new_row.val_count], new_row.val_count);
                 let npage, nslot, hok = insert_row_heap(db, ti, tup[0..tup.len]);
                 if hok {

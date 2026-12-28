@@ -15,6 +15,25 @@ let STMT_ROLLBACK: u8 = 10;
 let STMT_SELECT_EXPR: u8 = 11;
 let STMT_EXPLAIN: u8 = 12;
 let STMT_SET: u8 = 13;
+let STMT_VACUUM: u8 = 14;
+
+let VAL_INT: u8 = 1;
+let VAL_TEXT: u8 = 2;
+let VAL_BOOL: u8 = 3;
+let VAL_NULL: u8 = 4;
+
+let OP_EQ: u8 = 1;
+let OP_NEQ: u8 = 2;
+let OP_LT: u8 = 3;
+let OP_LTE: u8 = 4;
+let OP_GT: u8 = 5;
+let OP_GTE: u8 = 6;
+let OP_IS_NULL: u8 = 7;
+let OP_IS_NOT_NULL: u8 = 8;
+let OP_LIKE: u8 = 9;
+
+let LOGIC_AND: u8 = 1;
+let LOGIC_OR: u8 = 2;
 
 let AGG_NONE: u8 = 0;
 let AGG_COUNT_STAR: u8 = 1;
@@ -24,18 +43,9 @@ let AGG_AVG: u8 = 4;
 let AGG_MIN: u8 = 5;
 let AGG_MAX: u8 = 6;
 
-let VAL_INT: u8 = 1;
-let VAL_TEXT: u8 = 2;
-let VAL_BOOL: u8 = 3;
-
-let OP_EQ: u8 = 1;
-let OP_NEQ: u8 = 2;
-let OP_LT: u8 = 3;
-let OP_LTE: u8 = 4;
-let OP_GT: u8 = 5;
-let OP_GTE: u8 = 6;
-
 let MAX_TEXT: i64 = 128;
+let MAX_PREDS: i64 = 8;
+let MAX_SETS: i64 = 16;
 
 struct Value {
     kind: u8,
@@ -50,11 +60,23 @@ struct NameBuf {
     len: i64,
 }
 
-struct WhereClause {
-    has_where: bool,
+struct Predicate {
     col_name: u8[64],
     col_len: i64,
     op: u8,
+    val: Value,
+}
+
+struct WhereClause {
+    has_where: bool,
+    preds: Predicate[8],
+    logic: u8[8],   // logic[i] joins preds[i-1] and preds[i] (LOGIC_AND / LOGIC_OR)
+    pred_count: i64,
+}
+
+struct SetAssign {
+    col_name: u8[64],
+    col_len: i64,
     val: Value,
 }
 
@@ -62,6 +84,7 @@ struct ColSpec {
     name: u8[64],
     name_len: i64,
     col_type: u8,
+    flags: u8,
 }
 
 struct Statement {
@@ -71,17 +94,30 @@ struct Statement {
     // CREATE TABLE
     col_specs: ColSpec[16],
     col_spec_count: i64,
-    // INSERT
+    // INSERT (optional explicit column list)
+    insert_cols: NameBuf[16],
+    insert_col_count: i64,
     values: Value[16],
     value_count: i64,
     // SELECT
     select_all: bool,
     select_cols: NameBuf[16],
     select_col_count: i64,
-    // Aggregate (single aggregate per SELECT in current slice)
+    // INNER JOIN
+    has_join: bool,
+    join_table: u8[64],
+    join_table_len: i64,
+    join_left_col: u8[64],
+    join_left_len: i64,
+    join_right_col: u8[64],
+    join_right_len: i64,
+    // Aggregate + optional GROUP BY
     agg_kind: u8,
     agg_col: u8[64],
     agg_col_len: i64,
+    has_group_by: bool,
+    group_col: u8[64],
+    group_col_len: i64,
     // Literal SELECT (no FROM)
     expr_is_version: bool,
     expr_val: Value,
@@ -93,10 +129,9 @@ struct Statement {
     order_desc: bool,
     has_limit: bool,
     limit_val: i64,
-    // UPDATE
-    set_col: u8[64],
-    set_col_len: i64,
-    set_val: Value,
+    // UPDATE (multi-column SET)
+    set_assigns: SetAssign[16],
+    set_count: i64,
     // Shared
     where_clause: WhereClause,
 }
@@ -105,12 +140,24 @@ fn empty_value() -> Value {
     return Value { kind: VAL_INT, int_val: 0, bool_val: false, text: [0; 128], text_len: 0 };
 }
 
+fn null_value() -> Value {
+    return Value { kind: VAL_NULL, int_val: 0, bool_val: false, text: [0; 128], text_len: 0 };
+}
+
 fn empty_name() -> NameBuf {
     return NameBuf { data: [0; 64], len: 0 };
 }
 
+fn empty_pred() -> Predicate {
+    return Predicate { col_name: [0; 64], col_len: 0, op: OP_EQ, val: empty_value() };
+}
+
+fn empty_set_assign() -> SetAssign {
+    return SetAssign { col_name: [0; 64], col_len: 0, val: empty_value() };
+}
+
 fn empty_col_spec() -> ColSpec {
-    return ColSpec { name: [0; 64], name_len: 0, col_type: 0 };
+    return ColSpec { name: [0; 64], name_len: 0, col_type: 0, flags: 0 };
 }
 
 fn empty_stmt() -> Statement {
@@ -120,14 +167,26 @@ fn empty_stmt() -> Statement {
         table_len: 0,
         col_specs: [empty_col_spec(); 16],
         col_spec_count: 0,
+        insert_cols: [empty_name(); 16],
+        insert_col_count: 0,
         values: [empty_value(); 16],
         value_count: 0,
         select_all: false,
         select_cols: [empty_name(); 16],
         select_col_count: 0,
+        has_join: false,
+        join_table: [0; 64],
+        join_table_len: 0,
+        join_left_col: [0; 64],
+        join_left_len: 0,
+        join_right_col: [0; 64],
+        join_right_len: 0,
         agg_kind: AGG_NONE,
         agg_col: [0; 64],
         agg_col_len: 0,
+        has_group_by: false,
+        group_col: [0; 64],
+        group_col_len: 0,
         expr_is_version: false,
         expr_val: empty_value(),
         is_explain: false,
@@ -137,15 +196,13 @@ fn empty_stmt() -> Statement {
         order_desc: false,
         has_limit: false,
         limit_val: 0,
-        set_col: [0; 64],
-        set_col_len: 0,
-        set_val: empty_value(),
+        set_assigns: [empty_set_assign(); 16],
+        set_count: 0,
         where_clause: WhereClause {
             has_where: false,
-            col_name: [0; 64],
-            col_len: 0,
-            op: OP_EQ,
-            val: empty_value(),
+            preds: [empty_pred(); 8],
+            logic: [LOGIC_AND; 8],
+            pred_count: 0,
         },
     };
 }

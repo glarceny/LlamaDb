@@ -114,17 +114,21 @@ fn send_result(cfd: i32, res: const sql_exec::QueryResult&) -> bool {
         var dr: u8[>..] = [];
         push_u16be(dr, res.col_count as u16);
         for c in res.col_count {
-            txt.clear();
             let v = res.rows[r].values[c];
-            if v.kind == sql_ast::VAL_INT {
-                format(txt, v.int_val);
-            } else if v.kind == sql_ast::VAL_BOOL {
-                txt.append(if v.bool_val { "t" } else { "f" });
+            if v.kind == sql_ast::VAL_NULL {
+                push_u32be(dr, 0xFFFFFFFF); // SQL NULL (-1)
             } else {
-                txt.append(v.text[0..v.text_len]);
+                txt.clear();
+                if v.kind == sql_ast::VAL_INT {
+                    format(txt, v.int_val);
+                } else if v.kind == sql_ast::VAL_BOOL {
+                    txt.append(if v.bool_val { "t" } else { "f" });
+                } else {
+                    txt.append(v.text[0..v.text_len]);
+                }
+                push_u32be(dr, txt.len as u32);
+                for k in txt.len { dr.push(txt[k]); }
             }
-            push_u32be(dr, txt.len as u32);
-            for k in txt.len { dr.push(txt[k]); }
         }
         if !send_msg(cfd, 'D', dr[0..dr.len]) { return false; }
     }
@@ -134,8 +138,14 @@ fn send_result(cfd: i32, res: const sql_exec::QueryResult&) -> bool {
     return send_cmd_complete(cfd, tag);
 }
 
-// Performs PostgreSQL v3 startup handshake (including SSLRequest -> 'N').
-fn handle_startup(cfd: i32, conn_id: u32) -> bool {
+fn send_auth_cleartext_request(cfd: i32) -> bool {
+    var p: u8[>..] = [];
+    push_u32be(p, 3); // AuthenticationCleartextPassword
+    return send_msg(cfd, 'R', p[0..p.len]);
+}
+
+// Performs PostgreSQL v3 startup handshake (SSLRequest -> 'N', optional password auth).
+fn handle_startup(cfd: i32, conn_id: u32, expected_password: const u8[:]) -> bool {
     var hdr8: u8[8] = [0; 8];
     for _ in 4 {
         let n = pal_net::tcp_read_exact(cfd, hdr8[0..8]);
@@ -155,6 +165,22 @@ fn handle_startup(cfd: i32, conn_id: u32) -> bool {
             var body: u8[>..] = [];
             for _ in rem { body.push(0); }
             if pal_net::tcp_read_exact(cfd, body[0..rem]) != rem { return false; }
+        }
+        if expected_password.len > 0 {
+            if !send_auth_cleartext_request(cfd) { return false; }
+            var ph: u8[5] = [0; 5];
+            if pal_net::tcp_read_exact(cfd, ph[0..5]) != 5 || ph[0] != 'p' { return false; }
+            let plen = codec::get_u32be(ph[0..5], 1) as i64 - 4;
+            if plen < 0 || plen > 1024 { return false; }
+            var pb: u8[>..] = [];
+            for _ in plen { pb.push(0); }
+            if plen > 0 && pal_net::tcp_read_exact(cfd, pb[0..plen]) != plen { return false; }
+            var clean_len = plen;
+            while clean_len > 0 && pb[clean_len - 1] == 0 { clean_len = clean_len - 1; }
+            if !catalog::str_eq(pb[0..clean_len], expected_password) {
+                send_error(cfd, "28P01", "password authentication failed");
+                return false;
+            }
         }
         if !send_auth_ok(cfd) { return false; }
         if !send_param_status(cfd, "server_version", "16.0 (LlamaDB 0.0.1.0)") { return false; }
@@ -297,8 +323,8 @@ fn bind_params(
 
 // Serves a single client session until disconnect ('X' or EOF).
 // Supports both Simple Query ('Q') and Extended Query ('P','B','D','E','S','C','H').
-fn serve_client(db: sql_exec::Database&, cfd: i32, conn_id: u32) {
-    if !handle_startup(cfd, conn_id) {
+fn serve_client(db: sql_exec::Database&, cfd: i32, conn_id: u32, expected_password: const u8[:]) {
+    if !handle_startup(cfd, conn_id, expected_password) {
         pal_net::tcp_close(cfd);
         return;
     }

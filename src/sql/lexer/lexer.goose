@@ -17,6 +17,7 @@ let TOK_LTE: u8 = 12;
 let TOK_GT: u8 = 13;
 let TOK_GTE: u8 = 14;
 let TOK_ERROR: u8 = 15;
+let TOK_DOT: u8 = 16;
 
 let MAX_TOK_TEXT: i64 = 128;
 
@@ -70,6 +71,7 @@ fn tokenize(input: const u8[:]) -> Token[>..], bool {
         if c == ')' { toks.push(make_tok(TOK_RPAREN, ")", 0)); i = i + 1; continue; }
         if c == ',' { toks.push(make_tok(TOK_COMMA, ",", 0)); i = i + 1; continue; }
         if c == ';' { toks.push(make_tok(TOK_SEMI, ";", 0)); i = i + 1; continue; }
+        if c == '.' { toks.push(make_tok(TOK_DOT, ".", 0)); i = i + 1; continue; }
         if c == '*' { toks.push(make_tok(TOK_STAR, "*", 0)); i = i + 1; continue; }
         if c == '=' { toks.push(make_tok(TOK_EQ, "=", 0)); i = i + 1; continue; }
         if c == '!' && i + 1 < n && input[i + 1] == '=' {

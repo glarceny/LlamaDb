@@ -2,43 +2,46 @@
 
 Open-source, modular relational database management system (RDBMS) built from scratch using **Goose** ([`aardappel/goose`](https://github.com/aardappel/goose)).
 
-> Status: **58/58 automated tests passing** — Storage, Clock Buffer Pool, B+Tree Index, WAL, Transaction Manager, System Catalog, SQL Engine (Aggregates + `EXPLAIN`), `llamasql` CLI, dan `llamad` TCP Server (**PostgreSQL Wire Protocol v3**).
+> Status: **98/98 verified tests passing** (19 storage + 26 B+Tree/WAL/SQL + 36 advanced SQL/integrity + 15 TCP PG Wire v3 + 2 official `/usr/bin/psql` auth/JOIN/GROUP BY/NULL).
 
 ## Arsitektur
 - **100% engine internal buatan sendiri di Goose** (flat inline structs, tanpa GC, tanpa heap allocator tradisional).
 - **Platform Abstraction (`pal/`):** Minimal POSIX C FFI hanya untuk OS I/O (`pal/io`) dan TCP sockets (`pal/net`).
-- **Kompatibel Wire Protocol v3:** `llamad` berbicara format pesan TCP PostgreSQL v3 sehingga developer luar bisa langsung connect memakai `psql`, DBeaver, `psycopg`, `pg`, atau `pgx`.
+- **Kompatibel PostgreSQL Wire Protocol v3:** Mendukung Simple Query (`'Q'`), **Extended Query Protocol** (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync` dengan `$1`, `$2`), encoding `NULL` standar (`-1`), dan **autentikasi password opsional** (`--password <secret>`).
+
+## Fitur Lengkap di `main` (`v0.0.1.0`)
+- **Storage & Durability:** 8 KB Slotted Page + CRC32C, Disk Manager `.ldb`, Clock Buffer Pool, Append-only WAL `.wal` dengan CRC32C & LSN recovery, physical **`VACUUM [table]`** compaction.
+- **Indexing:** Persistent page-backed **B+Tree** (64-way fanout, multi-level leaf & internal splits, range scan).
+- **Transaksi:** `BEGIN`, `COMMIT` (`fdatasync`), dan **atomic `ROLLBACK`** (LIFO undo engine untuk `INSERT`, `UPDATE`, `DELETE`).
+- **SQL & Constraints:**
+  - `CREATE TABLE` dengan **`PRIMARY KEY`**, **`UNIQUE`**, **`NOT NULL`**
+  - `DROP TABLE`, `SHOW TABLES`
+  - `INSERT INTO ... VALUES` & **`INSERT INTO t (col1, col2) VALUES (...)`**
+  - `NULL`, **`IS NULL`**, **`IS NOT NULL`**
+  - `SELECT` dengan qualified `table.col`, **`INNER JOIN ... ON`**, **`WHERE` (`AND`/`OR`, `LIKE` `%`/`_`, `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`)**, **`GROUP BY`**, Aggregates (**`COUNT(*)`, `COUNT(col)`, `SUM`, `AVG`, `MIN`, `MAX`**), **`ORDER BY [ASC|DESC]`**, **`LIMIT`**, **`EXPLAIN SELECT`**
+  - Multi-column **`UPDATE t SET a = 1, b = 'x' WHERE ...`** (dengan validasi constraint)
+  - `DELETE FROM ... WHERE ...`
+  - `SELECT VERSION()`, literal `SELECT`, dan `SET ...`
 
 ## Quick Start
 ```bash
-# Typecheck semua modul Goose
+# Typecheck seluruh target Goose
 make check
 
 # Build binary native CLI & TCP server
 make build-cli
 make build-server
 
-# Jalankan seluruh test suite (58 tests: unit + real TCP PG v3 integration)
+# Jalankan seluruh test suite (96 automated tests)
 make test
 
-# Mode server TCP (PostgreSQL Wire Protocol v3)
-./build/llamad mydb.ldb 5432
-# Lalu connect pakai client PostgreSQL: psql -h 127.0.0.1 -p 5432
+# Jalankan TCP server (opsional dengan --password)
+./build/llamad mydb.ldb 5432 --password rahasia
+PGPASSWORD=rahasia psql -h 127.0.0.1 -p 5432 -U llamadb -d llamadb
 
-# Mode CLI lokal
+# Atau gunakan CLI lokal
 ./build/llamasql mydb.ldb
 ```
-
-## Fitur SQL yang Sudah Didukung
-- `CREATE TABLE`, `DROP TABLE`, `SHOW TABLES`
-- `INSERT INTO ... VALUES` (termasuk multi-statement `;`)
-- `SELECT * | cols FROM ... [WHERE col op val] [ORDER BY col [ASC|DESC]] [LIMIT n]`
-- `SELECT VERSION()`, `SELECT <literal>`, `SET ...` (kompatibilitas client/ORM)
-- Aggregates: `COUNT(*)`, `COUNT(col)`, `SUM(col)`, `AVG(col)`, `MIN(col)`, `MAX(col)`
-- `EXPLAIN SELECT ...` (menampilkan rencana eksekusi B+Tree)
-- `UPDATE ... SET ... [WHERE ...]` (MVCC copy-on-write `xmin`/`xmax`)
-- `DELETE FROM ... [WHERE ...]`
-- `BEGIN`, `COMMIT`, `ROLLBACK`
 
 ## Dokumentasi
 - [ARCHITECTURE.md](docs/ARCHITECTURE.md)

@@ -11,10 +11,16 @@ let MAX_NAME: i64 = 64;
 let MAX_COLS: i64 = 16;
 let MAX_TABLES: i64 = 32;
 
+// Column constraint flags (bitmask)
+let FLAG_NOT_NULL: u8 = 1;
+let FLAG_UNIQUE: u8 = 2;
+let FLAG_PRIMARY_KEY: u8 = 4;
+
 struct ColumnDef {
     name: u8[64],
     name_len: i64,
     col_type: u8,
+    flags: u8,
 }
 
 struct TableDef {
@@ -35,7 +41,7 @@ struct Catalog {
 }
 
 fn empty_col() -> ColumnDef {
-    return ColumnDef { name: [0; 64], name_len: 0, col_type: COL_INT };
+    return ColumnDef { name: [0; 64], name_len: 0, col_type: COL_INT, flags: 0 };
 }
 
 fn empty_table() -> TableDef {
@@ -149,6 +155,7 @@ fn save(cat: Catalog&, bp: buffer::BufferPool&, dm: disk::DiskManager&) -> bool 
             for k in 4 { payload.push(tmp4[k]); }
             for k in clen { payload.push(cat.tables[i].columns[c].name[k]); }
             payload.push(cat.tables[i].columns[c].col_type);
+            payload.push(cat.tables[i].columns[c].flags);
         }
     }
 
@@ -201,9 +208,10 @@ fn load(bp: buffer::BufferPool&, dm: disk::DiskManager&) -> Catalog, bool {
             if c < MAX_COLS {
                 tbl.columns[c].name_len = copy_name(tbl.columns[c].name[0..MAX_NAME], raw[pos..pos + clen]);
                 tbl.columns[c].col_type = raw[pos + clen];
+                tbl.columns[c].flags = raw[pos + clen + 1];
                 tbl.col_count = c + 1;
             }
-            pos = pos + clen + 1;
+            pos = pos + clen + 2;
         }
         cat.tables[ti] = tbl;
         cat.table_count = ti + 1;
