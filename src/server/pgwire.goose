@@ -431,7 +431,7 @@ fn handle_startup(cfd: i32, conn_id: u32, expected_password: const u8[:]) -> boo
             if !handle_scram_sha256(cfd, expected_password) { return false; }
         }
         if !send_auth_ok(cfd) { return false; }
-        if !send_param_status(cfd, "server_version", "16.0 (LlamaDB 0.1.1.0)") { return false; }
+        if !send_param_status(cfd, "server_version", "16.0 (LlamaDB 0.1.2.0)") { return false; }
         if !send_param_status(cfd, "client_encoding", "UTF8") { return false; }
         if !send_param_status(cfd, "standard_conforming_strings", "on") { return false; }
         var sec_buf: u8[4] = [0; 4];

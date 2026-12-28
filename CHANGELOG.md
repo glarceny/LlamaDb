@@ -2,7 +2,7 @@
 
 All notable changes to **LlamaDB** are documented in this file.
 
-## [Unreleased] (on top of v0.1.1.0)
+## [0.1.2.0] — 2026-12-28
 ### Added
 - **Persistent secondary 300-way B+Tree index (`CREATE [UNIQUE] INDEX [IF NOT EXISTS] ... ON <table> (<int_or_text_col>);` & `DROP INDEX [IF EXISTS]`):**
   - Backward-compatible `"SEC1"` catalog serialization (`catalog.goose`), guarded outside active `BEGIN` transactions.

@@ -37,7 +37,7 @@ fn parse_port(s: const u8[:]) -> i32, bool {
 fn main() {
     let argv = args();
     if argv.len < 2 {
-        print("LlamaDB v0.1.1.0 — llamad server (PostgreSQL Wire Protocol v3, TCP/TLS or Unix socket)");
+        print("LlamaDB v0.1.2.0 — llamad server (PostgreSQL Wire Protocol v3, TCP/TLS or Unix socket)");
         print("Usage: llamad <db_path> [port] [--bind-all] [--unix <socket_path>] [--ssl-cert <pem> --ssl-key <pem>] [--password <secret>]");
         return;
     }
@@ -117,10 +117,10 @@ fn main() {
     let auth_mode = if password.len > 0 { "scram-sha-256" } else { "trust" };
     let tls_mode = if pal_net::tls_enabled() != 0 { "tls-1.2+" } else { "off" };
     if use_unix {
-        print("LlamaDB v0.1.1.0 server listening on unix:", unix_path, " (PG Wire v3, auth=", auth_mode, ", tls=", tls_mode, ")");
+        print("LlamaDB v0.1.2.0 server listening on unix:", unix_path, " (PG Wire v3, auth=", auth_mode, ", tls=", tls_mode, ")");
     } else {
         let host = if bind_all != 0 { "0.0.0.0" } else { "127.0.0.1" };
-        print("LlamaDB v0.1.1.0 server listening on ", host, ":", port, " (PG Wire v3, auth=", auth_mode, ", tls=", tls_mode, ")");
+        print("LlamaDB v0.1.2.0 server listening on ", host, ":", port, " (PG Wire v3, auth=", auth_mode, ", tls=", tls_mode, ")");
     }
     print("Database file: ", db_path);
     if db.wm.truncated_bytes > 0 {

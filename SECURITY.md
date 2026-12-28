@@ -1,6 +1,6 @@
 # Security Policy
 
-LlamaDB (`v0.1.1.0`) is an **early-stage / experimental** relational database engine written in Goose. It is **not yet recommended for critical production workloads storing sensitive regulated data**, though it implements strong foundational security controls.
+LlamaDB (`v0.1.2.0`) is an **early-stage / experimental** relational database engine written in Goose. It is **not yet recommended for critical production workloads storing sensitive regulated data**, though it implements strong foundational security controls.
 
 ## Implemented Security Controls
 - **Transport Encryption:** Native OpenSSL **TLS 1.2/1.3** (`--ssl-cert <pem> --ssl-key <pem>`), minimum TLS 1.2 enforced, `SIGPIPE`-safe abrupt disconnect handling, tested against `/usr/bin/psql sslmode=require` (`TLSv1.3`, `TLS_AES_256_GCM_SHA384`).

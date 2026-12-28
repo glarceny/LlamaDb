@@ -1,12 +1,12 @@
 # LlamaDB vs PostgreSQL 17/18 — Perbandingan Arsitektur & Roadmap
 
-Dokumen ini membandingkan **LlamaDB `v0.1.1.0`** (engine eksperimental baru berbasis **Goose**) secara jujur dan objektif terhadap **PostgreSQL 17/18** pada tiap subsistem utama.
+Dokumen ini membandingkan **LlamaDB `v0.1.2.0`** (engine eksperimental baru berbasis **Goose**) secara jujur dan objektif terhadap **PostgreSQL 17/18** pada tiap subsistem utama.
 
 ---
 
 ## Ringkasan Per Subsistem
 
-| Subsistem | Standar PostgreSQL 17/18 | Status LlamaDB `v0.1.1.0` | Prioritas Menuju `v0.2.0.0+` |
+| Subsistem | Standar PostgreSQL 17/18 | Status LlamaDB `v0.1.2.0` | Prioritas Menuju `v0.2.0.0+` |
 |---|---|---|---|
 | **Storage Page** | 8 KB Slotted Page, default data checksum aktif (PG 18), FSM & VM | ✅ **8 KB Slotted Page + CRC32C checksum disegel saat flush (`0600` owner-only)** (`page.goose`, `buffer.goose`) | Tambah FSM & Visibility Map |
 | **Buffer Pool** | Shared buffers, Clock-sweep eviction, SLRU cache banks (PG 17) | ✅ **64-frame Clock eviction** (512 KB flat slab, zero-GC) + **O(1) direct-mapped lookup cache** | Perbesar pool & per-page latch |
