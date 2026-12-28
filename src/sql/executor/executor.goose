@@ -3314,6 +3314,79 @@ fn try_pg_compat(db: Database&, sql: const u8[:]) -> QueryResult, bool {
             res.affected = res.rows.len;
             return res, true;
         }
+        if fp_eat_kw(sql, pos, "ROLES") {
+            var res = ok_msg("SHOW ROLES", 0);
+            res.col_count = 5;
+            res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "role_name");
+            res.col_names[1].len = catalog::copy_name(res.col_names[1].data[0..64], "superuser");
+            res.col_names[2].len = catalog::copy_name(res.col_names[2].data[0..64], "can_login");
+            res.col_names[3].len = catalog::copy_name(res.col_names[3].data[0..64], "global_privs");
+            res.col_names[4].len = catalog::copy_name(res.col_names[4].data[0..64], "scram_verifier");
+            res.col_types[0] = catalog::COL_TEXT;
+            res.col_types[1] = catalog::COL_BOOL;
+            res.col_types[2] = catalog::COL_BOOL;
+            res.col_types[3] = catalog::COL_INT;
+            res.col_types[4] = catalog::COL_BOOL;
+            var br = empty_row(0);
+            br.values[0] = sql_ast::empty_value(); br.values[0].kind = sql_ast::VAL_TEXT;
+            br.values[0].text_len = catalog::copy_name(br.values[0].text[0..sql_ast::MAX_TEXT], "llamadb");
+            br.values[1] = sql_ast::bool_value(true);
+            br.values[2] = sql_ast::bool_value(true);
+            br.values[3] = sql_ast::int_value(catalog::PRIV_ALL);
+            br.values[4] = sql_ast::bool_value(false);
+            br.val_count = 5;
+            res.rows.push(br);
+            for ri in db.cat.role_count {
+                let rl = db.cat.roles[ri];
+                var rr = empty_row(ri + 1);
+                rr.values[0] = sql_ast::empty_value(); rr.values[0].kind = sql_ast::VAL_TEXT;
+                rr.values[0].text_len = catalog::copy_name(rr.values[0].text[0..sql_ast::MAX_TEXT], rl.name[0..rl.name_len]);
+                rr.values[1] = sql_ast::bool_value(rl.is_superuser);
+                rr.values[2] = sql_ast::bool_value(rl.can_login);
+                rr.values[3] = sql_ast::int_value(rl.privs);
+                rr.values[4] = sql_ast::bool_value(rl.has_verifier);
+                rr.val_count = 5;
+                res.rows.push(rr);
+            }
+            res.affected = res.rows.len;
+            return res, true;
+        }
+        if fp_eat_kw(sql, pos, "FOREIGN") && fp_eat_kw(sql, pos, "KEYS") {
+            var res = ok_msg("SHOW FOREIGN KEYS", 0);
+            res.col_count = 5;
+            res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "child_table");
+            res.col_names[1].len = catalog::copy_name(res.col_names[1].data[0..64], "child_col");
+            res.col_names[2].len = catalog::copy_name(res.col_names[2].data[0..64], "parent_table");
+            res.col_names[3].len = catalog::copy_name(res.col_names[3].data[0..64], "parent_col");
+            res.col_names[4].len = catalog::copy_name(res.col_names[4].data[0..64], "on_delete");
+            for c in 5 { res.col_types[c] = catalog::COL_TEXT; }
+            for ti in db.cat.table_count {
+                if db.cat.tables[ti].dropped { continue; }
+                for k in db.cat.tables[ti].fk_count {
+                    let fk = db.cat.tables[ti].fks[k];
+                    if fk.ref_tbl_idx < 0 || fk.ref_tbl_idx >= db.cat.table_count || db.cat.tables[fk.ref_tbl_idx].dropped { continue; }
+                    var fr = empty_row(res.rows.len);
+                    var v0 = sql_ast::empty_value(); v0.kind = sql_ast::VAL_TEXT;
+                    v0.text_len = catalog::copy_name(v0.text[0..sql_ast::MAX_TEXT], db.cat.tables[ti].name[0..db.cat.tables[ti].name_len]);
+                    var v1 = sql_ast::empty_value(); v1.kind = sql_ast::VAL_TEXT;
+                    let cc_def = db.cat.tables[ti].columns[fk.col_idx];
+                    v1.text_len = catalog::copy_name(v1.text[0..sql_ast::MAX_TEXT], cc_def.name[0..cc_def.name_len]);
+                    var v2 = sql_ast::empty_value(); v2.kind = sql_ast::VAL_TEXT;
+                    v2.text_len = catalog::copy_name(v2.text[0..sql_ast::MAX_TEXT], db.cat.tables[fk.ref_tbl_idx].name[0..db.cat.tables[fk.ref_tbl_idx].name_len]);
+                    var v3 = sql_ast::empty_value(); v3.kind = sql_ast::VAL_TEXT;
+                    let pc_def = db.cat.tables[fk.ref_tbl_idx].columns[fk.ref_col_idx];
+                    v3.text_len = catalog::copy_name(v3.text[0..sql_ast::MAX_TEXT], pc_def.name[0..pc_def.name_len]);
+                    var v4 = sql_ast::empty_value(); v4.kind = sql_ast::VAL_TEXT;
+                    let act = if fk.on_delete == catalog::FK_ON_DELETE_CASCADE { "CASCADE" } else { "RESTRICT" };
+                    v4.text_len = catalog::copy_name(v4.text[0..sql_ast::MAX_TEXT], act);
+                    fr.values[0] = v0; fr.values[1] = v1; fr.values[2] = v2; fr.values[3] = v3; fr.values[4] = v4;
+                    fr.val_count = 5;
+                    res.rows.push(fr);
+                }
+            }
+            res.affected = res.rows.len;
+            return res, true;
+        }
         return err_msg(""), false;
     }
     pos = 0;
@@ -3336,6 +3409,67 @@ fn try_pg_compat(db: Database&, sql: const u8[:]) -> QueryResult, bool {
         fp_eat_kw(sql, pos, "SELECT");
         if fp_eat_kw(sql, pos, "CURRENT_USER") {
             return single_text_res("current_user", "llamadb"), true;
+        }
+        if fp_contains_ci(sql, "PG_STAT_USER_TABLES") {
+            var res = ok_msg("SELECT", 0);
+            res.col_count = 5;
+            res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "relname");
+            res.col_names[1].len = catalog::copy_name(res.col_names[1].data[0..64], "n_live_tup");
+            res.col_names[2].len = catalog::copy_name(res.col_names[2].data[0..64], "n_dead_tup");
+            res.col_names[3].len = catalog::copy_name(res.col_names[3].data[0..64], "n_indexes");
+            res.col_names[4].len = catalog::copy_name(res.col_names[4].data[0..64], "n_fks");
+            res.col_types[0] = catalog::COL_TEXT;
+            res.col_types[1] = catalog::COL_INT;
+            res.col_types[2] = catalog::COL_INT;
+            res.col_types[3] = catalog::COL_INT;
+            res.col_types[4] = catalog::COL_INT;
+            for ti in db.cat.table_count {
+                if db.cat.tables[ti].dropped { continue; }
+                var ks: i64[>..] = [];
+                var ps: u64[>..] = [];
+                var ss: u64[>..] = [];
+                btree::scan_range(db.bp, db.dm, db.cat.tables[ti].index_root_page, 0, 0x7FFFFFFFFFFFFFFF, ks, ps, ss);
+                let live_rows = load_table_rows(db, ti);
+                let dead_n = if ks.len > live_rows.len { ks.len - live_rows.len } else { 0 };
+                var sr = empty_row(ti);
+                var v0 = sql_ast::empty_value(); v0.kind = sql_ast::VAL_TEXT;
+                v0.text_len = catalog::copy_name(v0.text[0..sql_ast::MAX_TEXT], db.cat.tables[ti].name[0..db.cat.tables[ti].name_len]);
+                sr.values[0] = v0;
+                sr.values[1] = sql_ast::int_value(live_rows.len);
+                sr.values[2] = sql_ast::int_value(dead_n);
+                sr.values[3] = sql_ast::int_value(1 + db.cat.tables[ti].sec_idx_count);
+                sr.values[4] = sql_ast::int_value(db.cat.tables[ti].fk_count);
+                sr.val_count = 5;
+                res.rows.push(sr);
+            }
+            res.affected = res.rows.len;
+            return res, true;
+        }
+        if fp_contains_ci(sql, "PG_STAT_DATABASE") {
+            var res = ok_msg("SELECT", 0);
+            res.col_count = 5;
+            res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "datname");
+            res.col_names[1].len = catalog::copy_name(res.col_names[1].data[0..64], "xact_commit");
+            res.col_names[2].len = catalog::copy_name(res.col_names[2].data[0..64], "xact_rollback");
+            res.col_names[3].len = catalog::copy_name(res.col_names[3].data[0..64], "wal_records");
+            res.col_names[4].len = catalog::copy_name(res.col_names[4].data[0..64], "wal_truncated_bytes");
+            res.col_types[0] = catalog::COL_TEXT;
+            res.col_types[1] = catalog::COL_INT;
+            res.col_types[2] = catalog::COL_INT;
+            res.col_types[3] = catalog::COL_INT;
+            res.col_types[4] = catalog::COL_INT;
+            var dr = empty_row(0);
+            var v0 = sql_ast::empty_value(); v0.kind = sql_ast::VAL_TEXT;
+            v0.text_len = catalog::copy_name(v0.text[0..sql_ast::MAX_TEXT], "llamadb");
+            dr.values[0] = v0;
+            dr.values[1] = sql_ast::int_value(db.tm.committed_count as! i64);
+            dr.values[2] = sql_ast::int_value(db.tm.aborted_count as! i64);
+            dr.values[3] = sql_ast::int_value(db.wm.records_written as! i64);
+            dr.values[4] = sql_ast::int_value(db.wm.truncated_bytes);
+            dr.val_count = 5;
+            res.rows.push(dr);
+            res.affected = 1;
+            return res, true;
         }
         if fp_contains_ci(sql, "PG_CATALOG.PG_DATABASE") {
             // Native support for official psql `\l` command.

@@ -131,7 +131,16 @@ def main():
             assert abs(ms - 29.75) < 1e-6, ms
             assert "btree_fanout|300" in run_psql("SHOW ALL;").stdout
             assert "12.5" in run_psql("DUMP metrics;").stdout
-            ok("native FLOAT64 (INT->FLOAT, SUM=29.75), SHOW ALL;, and DUMP float verified")
+            # 6c. Observability views: SHOW ROLES;, SHOW FOREIGN KEYS;, pg_stat_user_tables, pg_stat_database
+            assert "llamadb|t|t|15|f" in run_psql("SHOW ROLES;").stdout
+            assert run_psql("CREATE TABLE m_tags (id INT PRIMARY KEY, mid INT REFERENCES metrics(id) ON DELETE CASCADE);").returncode == 0
+            fk_out = run_psql("SHOW FOREIGN KEYS;").stdout
+            assert "m_tags|mid|metrics|id|CASCADE" in fk_out, fk_out
+            st_tbl = run_psql("SELECT * FROM pg_stat_user_tables;").stdout
+            assert "items|498|" in st_tbl and "metrics|3|" in st_tbl, st_tbl
+            st_db = run_psql("SELECT * FROM pg_stat_database;").stdout
+            assert st_db.startswith("llamadb|"), st_db
+            ok("native FLOAT64 (INT->FLOAT, SUM=29.75), SHOW ALL/ROLES/FOREIGN KEYS, pg_stat_*, and DUMP float verified")
         finally:
             proc.terminate()
             proc.wait(timeout=5)

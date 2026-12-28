@@ -2,6 +2,14 @@
 
 All notable changes to **LlamaDB** are documented in this file.
 
+## [Unreleased] (on top of v0.1.4.0)
+### Added
+- **Observability & Introspection views (`SHOW ROLES;`, `SHOW FOREIGN KEYS;`, `pg_stat_user_tables`, `pg_stat_database`):**
+  - `SHOW ROLES;` reports bootstrap & persistent RBAC roles (`superuser`, `can_login`, `global_privs`, `scram_verifier`).
+  - `SHOW FOREIGN KEYS;` lists active referential constraints (`child_table`, `child_col`, `parent_table`, `parent_col`, `on_delete`).
+  - `pg_stat_user_tables` reports `relname`, `n_live_tup`, `n_dead_tup`, `n_indexes`, and `n_fks`.
+  - `pg_stat_database` reports `datname`, `xact_commit`, `xact_rollback`, `wal_records`, and `wal_truncated_bytes`.
+
 ## [0.1.4.0] — 2026-12-28
 ### Added
 - **Per-table RBAC ACL (`GRANT/REVOKE <priv> ON <table> TO/FROM <role>`, `"ACL1"` catalog):**
