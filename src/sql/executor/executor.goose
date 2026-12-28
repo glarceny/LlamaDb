@@ -2190,6 +2190,125 @@ fn try_fast_pk_delete(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     return ok_msg("DELETE 1", 1), true;
 }
 
+// Fast O(log N) single-column UPDATE by INT PRIMARY KEY on non-UNIQUE/non-PK column.
+// Falls back cleanly to full sql_parser::parse() for PK/UNIQUE mutations or multi-column SET.
+fn try_fast_pk_update(db: Database&, sql: const u8[:]) -> QueryResult, bool {
+    var pos: i64 = 0;
+    if !fp_eat_kw(sql, pos, "UPDATE") { return err_msg(""), false; }
+    let t0, t1, tok = fp_read_ident(sql, pos);
+    if !tok { return err_msg(""), false; }
+    let ti = catalog::find_table(db.cat, sql[t0..t1]);
+    if ti < 0 { return err_msg(""), false; }
+    if !fp_eat_kw(sql, pos, "SET") { return err_msg(""), false; }
+    let s0, s1, sok = fp_read_ident(sql, pos);
+    if !sok { return err_msg(""), false; }
+    let sci = catalog::find_column(db.cat.tables[ti], sql[s0..s1]);
+    if sci < 0 { return err_msg(""), false; }
+    let sflags = db.cat.tables[ti].columns[sci].flags;
+    if (sflags & (catalog::FLAG_PRIMARY_KEY | catalog::FLAG_UNIQUE)) != 0 {
+        return err_msg(""), false; // let full validator handle PK/UNIQUE checks
+    }
+    fp_skip_ws(sql, pos);
+    if pos >= sql.len || sql[pos] != '=' { return err_msg(""), false; }
+    pos = pos + 1;
+    fp_skip_ws(sql, pos);
+    if pos >= sql.len { return err_msg(""), false; }
+
+    var new_val = sql_ast::null_value();
+    let ct = db.cat.tables[ti].columns[sci].col_type;
+    if fp_eat_kw(sql, pos, "NULL") {
+        if (sflags & catalog::FLAG_NOT_NULL) != 0 {
+            return err_msg("NOT NULL constraint violation"), true;
+        }
+        new_val.kind = sql_ast::VAL_NULL;
+    } else if ct == catalog::COL_INT {
+        let iv, iok = fp_read_int(sql, pos);
+        if !iok { return err_msg(""), false; }
+        new_val.kind = sql_ast::VAL_INT;
+        new_val.int_val = iv;
+    } else if ct == catalog::COL_TEXT {
+        if sql[pos] != '\'' { return err_msg(""), false; }
+        pos = pos + 1;
+        let q0 = pos;
+        while pos < sql.len && sql[pos] != '\'' { pos = pos + 1; }
+        if pos >= sql.len || pos - q0 > sql_ast::MAX_TEXT { return err_msg(""), false; }
+        if pos + 1 < sql.len && sql[pos + 1] == '\'' { return err_msg(""), false; }
+        new_val.kind = sql_ast::VAL_TEXT;
+        new_val.text_len = catalog::copy_name(new_val.text[0..sql_ast::MAX_TEXT], sql[q0..pos]);
+        pos = pos + 1;
+    } else if ct == catalog::COL_BOOL {
+        if fp_eat_kw(sql, pos, "TRUE") {
+            new_val.kind = sql_ast::VAL_BOOL;
+            new_val.bool_val = true;
+        } else if fp_eat_kw(sql, pos, "FALSE") {
+            new_val.kind = sql_ast::VAL_BOOL;
+            new_val.bool_val = false;
+        } else {
+            return err_msg(""), false;
+        }
+    } else {
+        return err_msg(""), false;
+    }
+
+    if !fp_eat_kw(sql, pos, "WHERE") { return err_msg(""), false; }
+    let w0, w1, wok = fp_read_ident(sql, pos);
+    if !wok { return err_msg(""), false; }
+    let pci = catalog::find_column(db.cat.tables[ti], sql[w0..w1]);
+    if pci < 0 { return err_msg(""), false; }
+    if (db.cat.tables[ti].columns[pci].flags & catalog::FLAG_PRIMARY_KEY) == 0 { return err_msg(""), false; }
+    if db.cat.tables[ti].columns[pci].col_type != catalog::COL_INT { return err_msg(""), false; }
+    fp_skip_ws(sql, pos);
+    if pos >= sql.len || sql[pos] != '=' { return err_msg(""), false; }
+    pos = pos + 1;
+    let key_val, kok = fp_read_int(sql, pos);
+    if !kok { return err_msg(""), false; }
+    fp_skip_ws(sql, pos);
+    if pos < sql.len && sql[pos] == ';' { pos = pos + 1; }
+    fp_skip_ws(sql, pos);
+    if pos != sql.len { return err_msg(""), false; }
+
+    let rp, rs, found = btree::search(db.bp, db.dm, db.cat.tables[ti].index_root_page, key_val);
+    if !found { return err_msg(""), false; }
+    let f, fok = buffer::fetch_page(db.bp, db.dm, rp);
+    if !fok { return err_msg(""), false; }
+    let raw, rok = page::get_tuple(buffer::frame_slice(db.bp, f), rs as i64);
+    var matched = false;
+    var row = empty_row(0);
+    if rok {
+        var dok = false;
+        row, dok = decode_tuple(raw, db.cat.tables[ti]);
+        if dok && row.values[pci].kind == sql_ast::VAL_INT && row.values[pci].int_val == key_val {
+            matched = true;
+        }
+    }
+    buffer::unpin_page(db.bp, f, false);
+    if !matched { return err_msg(""), false; }
+
+    let tid = if db.tm.active { db.tm.current_tx_id } else { 0 };
+    row.values[sci] = new_val;
+    let tup = encode_tuple(tid, row.row_id, row.values[0..row.val_count], row.val_count);
+    mark_tuple_dead(db, rp, rs, tid);
+    let npage, nslot, hok = insert_row_heap(db, ti, tup[0..tup.len]);
+    if !hok { return err_msg("failed to insert updated tuple"), true; }
+    btree::insert(db.bp, db.dm, db.cat.tables[ti].index_root_page, row.row_id, npage, nslot);
+    tx::push_undo(db.tm, tx::UndoEntry {
+        kind: tx::UNDO_UPDATE,
+        tbl_idx: ti,
+        row_id: row.row_id,
+        new_page: npage,
+        new_slot: nslot,
+        old_page: rp,
+        old_slot: rs,
+    });
+    tx::log_op(db.tm, db.wm, wal::REC_UPDATE, tup[0..tup.len]);
+    if !db.tm.active {
+        catalog::save(db.cat, db.bp, db.dm);
+        buffer::flush_all(db.bp, db.dm);
+        wal::sync(db.wm);
+    }
+    return ok_msg("UPDATE 1", 1), true;
+}
+
 fn execute_sql(db: Database&, sql: const u8[:]) -> QueryResult {
     if sql.len > 6 {
         let c0 = sql[0];
@@ -2200,6 +2319,9 @@ fn execute_sql(db: Database&, sql: const u8[:]) -> QueryResult {
             if ahit { return ra; }
         } else if c0 == 'I' || c0 == 'i' {
             let r, hit = try_fast_insert(db, sql);
+            if hit { return r; }
+        } else if c0 == 'U' || c0 == 'u' {
+            let r, hit = try_fast_pk_update(db, sql);
             if hit { return r; }
         } else if c0 == 'D' || c0 == 'd' {
             let r, hit = try_fast_pk_delete(db, sql);

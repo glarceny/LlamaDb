@@ -76,13 +76,18 @@ def main():
             assert run_psql("SELECT MAX(price) FROM items;").stdout.strip() == "5000"
             ok("fast-path COUNT/SUM/MIN/MAX exact over 500 rows")
 
-            # 4. Fast-path PK SELECT & DELETE
+            # 4. Fast-path PK SELECT, UPDATE & DELETE (incl. NOT NULL guard + undo ROLLBACK)
             assert run_psql("SELECT id, name, price FROM items WHERE id = 250;").stdout.strip() == "250|item_250|2500"
+            assert run_psql("UPDATE items SET price = 9999 WHERE id = 250;").returncode == 0
+            assert run_psql("SELECT price FROM items WHERE id = 250;").stdout.strip() == "9999"
+            assert run_psql("UPDATE items SET name = NULL WHERE id = 250;").returncode != 0
+            assert run_psql("BEGIN; UPDATE items SET price = 1111 WHERE id = 250; ROLLBACK;").returncode == 0
+            assert run_psql("SELECT price FROM items WHERE id = 250;").stdout.strip() == "9999"
             dr = run_psql("DELETE FROM items WHERE id = 250;")
             assert dr.returncode == 0 and "DELETE 1" in dr.stdout
             assert run_psql("SELECT COUNT(*) FROM items;").stdout.strip() == "499"
             assert run_psql("SELECT id FROM items WHERE id = 250;").stdout.strip() == ""
-            ok("O(log N) fast-path PK SELECT & DELETE exact")
+            ok("O(log N) fast-path PK SELECT, UPDATE (NOT NULL + ROLLBACK), & DELETE exact")
 
             # 5. Atomic SAVEPOINT + ROLLBACK TO
             assert run_psql("BEGIN; DELETE FROM items WHERE id = 1; SAVEPOINT s1; DELETE FROM items WHERE id = 2; ROLLBACK TO SAVEPOINT s1; COMMIT;").returncode == 0
