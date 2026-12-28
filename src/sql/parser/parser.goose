@@ -248,6 +248,58 @@ fn parse_create_table(p: Parser&, toks: const sql_lexer::Token[:]) -> sql_ast::S
     advance(p, toks);
 
     while cur(p, toks).kind != sql_lexer::TOK_RPAREN && cur(p, toks).kind != sql_lexer::TOK_EOF {
+        // Optional table-level constraint: FOREIGN KEY (col) REFERENCES parent(pcol) [ON DELETE ...]
+        if eat_kw(p, toks, "FOREIGN") {
+            if !expect_kw(p, toks, "KEY", "expected KEY after FOREIGN") { return st, false; }
+            if cur(p, toks).kind != sql_lexer::TOK_LPAREN { fail(p, "expected '(' after FOREIGN KEY"); return st, false; }
+            advance(p, toks);
+            let lc = cur(p, toks);
+            if lc.kind != sql_lexer::TOK_IDENT { fail(p, "expected local column name in FOREIGN KEY"); return st, false; }
+            var local_idx: i64 = -1;
+            for si in st.col_spec_count {
+                if catalog::str_eq_ci(st.col_specs[si].name[0..st.col_specs[si].name_len], lc.text[0..lc.text_len]) {
+                    local_idx = si;
+                }
+            }
+            if local_idx < 0 { fail(p, "unknown local column in FOREIGN KEY"); return st, false; }
+            advance(p, toks);
+            if cur(p, toks).kind != sql_lexer::TOK_RPAREN { fail(p, "expected ')' after FOREIGN KEY column"); return st, false; }
+            advance(p, toks);
+            if !expect_kw(p, toks, "REFERENCES", "expected REFERENCES after FOREIGN KEY (...)") { return st, false; }
+            let rt = cur(p, toks);
+            if rt.kind != sql_lexer::TOK_IDENT { fail(p, "expected referenced table name"); return st, false; }
+            st.col_specs[local_idx].has_fk = true;
+            st.col_specs[local_idx].fk_table_len = catalog::copy_name(st.col_specs[local_idx].fk_table[0..64], rt.text[0..rt.text_len]);
+            advance(p, toks);
+            if cur(p, toks).kind != sql_lexer::TOK_LPAREN { fail(p, "expected '(' after referenced table"); return st, false; }
+            advance(p, toks);
+            let rc = cur(p, toks);
+            if rc.kind != sql_lexer::TOK_IDENT { fail(p, "expected referenced column name"); return st, false; }
+            st.col_specs[local_idx].fk_col_len = catalog::copy_name(st.col_specs[local_idx].fk_col[0..64], rc.text[0..rc.text_len]);
+            advance(p, toks);
+            if cur(p, toks).kind != sql_lexer::TOK_RPAREN { fail(p, "expected ')' after referenced column"); return st, false; }
+            advance(p, toks);
+            st.col_specs[local_idx].fk_on_delete = catalog::FK_ON_DELETE_RESTRICT;
+            if eat_kw(p, toks, "ON") {
+                if !expect_kw(p, toks, "DELETE", "expected DELETE after ON") { return st, false; }
+                if eat_kw(p, toks, "CASCADE") {
+                    st.col_specs[local_idx].fk_on_delete = catalog::FK_ON_DELETE_CASCADE;
+                } else if eat_kw(p, toks, "RESTRICT") {
+                    st.col_specs[local_idx].fk_on_delete = catalog::FK_ON_DELETE_RESTRICT;
+                } else if eat_kw(p, toks, "NO") {
+                    if !expect_kw(p, toks, "ACTION", "expected ACTION after NO") { return st, false; }
+                    st.col_specs[local_idx].fk_on_delete = catalog::FK_ON_DELETE_RESTRICT;
+                } else {
+                    fail(p, "expected CASCADE, RESTRICT, or NO ACTION after ON DELETE");
+                    return st, false;
+                }
+            }
+            if cur(p, toks).kind == sql_lexer::TOK_COMMA {
+                advance(p, toks);
+                continue;
+            }
+            break;
+        }
         if st.col_spec_count >= catalog::MAX_COLS {
             fail(p, "too many columns (max 16)");
             return st, false;
@@ -284,6 +336,35 @@ fn parse_create_table(p: Parser&, toks: const sql_lexer::Token[:]) -> sql_ast::S
             } else if eat_kw(p, toks, "NOT") {
                 if !expect_kw(p, toks, "NULL", "expected NULL after NOT") { return st, false; }
                 spec.flags = spec.flags | catalog::FLAG_NOT_NULL;
+            } else if eat_kw(p, toks, "REFERENCES") {
+                let rt = cur(p, toks);
+                if rt.kind != sql_lexer::TOK_IDENT { fail(p, "expected referenced table name"); return st, false; }
+                spec.has_fk = true;
+                spec.fk_table_len = catalog::copy_name(spec.fk_table[0..64], rt.text[0..rt.text_len]);
+                advance(p, toks);
+                if cur(p, toks).kind != sql_lexer::TOK_LPAREN { fail(p, "expected '(' after referenced table"); return st, false; }
+                advance(p, toks);
+                let rc = cur(p, toks);
+                if rc.kind != sql_lexer::TOK_IDENT { fail(p, "expected referenced column name"); return st, false; }
+                spec.fk_col_len = catalog::copy_name(spec.fk_col[0..64], rc.text[0..rc.text_len]);
+                advance(p, toks);
+                if cur(p, toks).kind != sql_lexer::TOK_RPAREN { fail(p, "expected ')' after referenced column"); return st, false; }
+                advance(p, toks);
+                spec.fk_on_delete = catalog::FK_ON_DELETE_RESTRICT;
+                if eat_kw(p, toks, "ON") {
+                    if !expect_kw(p, toks, "DELETE", "expected DELETE after ON") { return st, false; }
+                    if eat_kw(p, toks, "CASCADE") {
+                        spec.fk_on_delete = catalog::FK_ON_DELETE_CASCADE;
+                    } else if eat_kw(p, toks, "RESTRICT") {
+                        spec.fk_on_delete = catalog::FK_ON_DELETE_RESTRICT;
+                    } else if eat_kw(p, toks, "NO") {
+                        if !expect_kw(p, toks, "ACTION", "expected ACTION after NO") { return st, false; }
+                        spec.fk_on_delete = catalog::FK_ON_DELETE_RESTRICT;
+                    } else {
+                        fail(p, "expected CASCADE, RESTRICT, or NO ACTION after ON DELETE");
+                        return st, false;
+                    }
+                }
             } else {
                 break;
             }

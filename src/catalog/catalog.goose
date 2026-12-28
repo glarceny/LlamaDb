@@ -11,11 +11,23 @@ let COL_FLOAT: u8 = 4;
 let MAX_NAME: i64 = 64;
 let MAX_COLS: i64 = 16;
 let MAX_TABLES: i64 = 64;
+let MAX_FKS: i64 = 4;
 
 // Column constraint flags (bitmask)
 let FLAG_NOT_NULL: u8 = 1;
 let FLAG_UNIQUE: u8 = 2;
 let FLAG_PRIMARY_KEY: u8 = 4;
+
+// Foreign key ON DELETE actions
+let FK_ON_DELETE_RESTRICT: u8 = 0;
+let FK_ON_DELETE_CASCADE: u8 = 1;
+
+struct ForeignKeyDef {
+    col_idx: i64,      // -1 = unused
+    ref_tbl_idx: i64,  // index in Catalog.tables
+    ref_col_idx: i64,  // index in parent columns
+    on_delete: u8,     // FK_ON_DELETE_RESTRICT / FK_ON_DELETE_CASCADE
+}
 
 struct ColumnDef {
     name: u8[64],
@@ -42,11 +54,18 @@ struct TableDef {
     sec_idx_col: i64,       // -1 = none
     sec_idx_root_page: u64, // 0 = none
     sec_idx_unique: bool,
+    // Persistent FOREIGN KEY definitions (saved in backward-compatible "FK01" trailer).
+    fks: ForeignKeyDef[4],
+    fk_count: i64,
 }
 
 struct Catalog {
     tables: TableDef[64],
     table_count: i64,
+}
+
+fn empty_fk() -> ForeignKeyDef {
+    return ForeignKeyDef { col_idx: -1, ref_tbl_idx: -1, ref_col_idx: -1, on_delete: FK_ON_DELETE_RESTRICT };
 }
 
 fn empty_col() -> ColumnDef {
@@ -71,6 +90,8 @@ fn empty_table() -> TableDef {
         sec_idx_col: -1,
         sec_idx_root_page: 0,
         sec_idx_unique: false,
+        fks: [empty_fk(); 4],
+        fk_count: 0,
     };
 }
 
@@ -208,6 +229,49 @@ fn save(cat: Catalog&, bp: buffer::BufferPool&, dm: disk::DiskManager&) -> bool 
         }
     }
 
+    // Backward-compatible foreign key section tagged with magic "FK01" (0x31304B46).
+    var remap: i64[64] = [-1; 64];
+    var fk_total: u32 = 0;
+    var r_active: i64 = 0;
+    for i in cat.table_count {
+        if cat.tables[i].dropped { continue; }
+        remap[i] = r_active;
+        r_active = r_active + 1;
+    }
+    for i in cat.table_count {
+        if cat.tables[i].dropped { continue; }
+        for k in cat.tables[i].fk_count {
+            let rti = cat.tables[i].fks[k].ref_tbl_idx;
+            if rti >= 0 && rti < cat.table_count && !cat.tables[rti].dropped {
+                fk_total = fk_total + 1;
+            }
+        }
+    }
+    if fk_total > 0 {
+        codec::put_u32le(tmp4[0..4], 0, 0x31304B46);
+        for k in 4 { payload.push(tmp4[k]); }
+        codec::put_u32le(tmp4[0..4], 0, fk_total);
+        for k in 4 { payload.push(tmp4[k]); }
+        for i in cat.table_count {
+            if cat.tables[i].dropped { continue; }
+            let src_idx = remap[i] as u32;
+            for k in cat.tables[i].fk_count {
+                let fk = cat.tables[i].fks[k];
+                if fk.ref_tbl_idx >= 0 && fk.ref_tbl_idx < cat.table_count && !cat.tables[fk.ref_tbl_idx].dropped {
+                    codec::put_u32le(tmp4[0..4], 0, src_idx);
+                    for b in 4 { payload.push(tmp4[b]); }
+                    codec::put_u32le(tmp4[0..4], 0, fk.col_idx as u32);
+                    for b in 4 { payload.push(tmp4[b]); }
+                    codec::put_u32le(tmp4[0..4], 0, remap[fk.ref_tbl_idx] as u32);
+                    for b in 4 { payload.push(tmp4[b]); }
+                    codec::put_u32le(tmp4[0..4], 0, fk.ref_col_idx as u32);
+                    for b in 4 { payload.push(tmp4[b]); }
+                    payload.push(fk.on_delete);
+                }
+            }
+        }
+    }
+
     if dm.catalog_root_page == 0 {
         let f, pid, ok = buffer::new_page(bp, dm, page::TYPE_META);
         if !ok { return false; }
@@ -313,6 +377,37 @@ fn load(bp: buffer::BufferPool&, dm: disk::DiskManager&) -> Catalog, bool {
                     }
                 } else {
                     pos = pos + ilen + 13;
+                }
+            }
+        }
+    }
+    // Optional backward-compatible foreign key section ("FK01").
+    if pos + 8 <= raw.len && codec::get_u32le(raw, pos) == 0x31304B46 {
+        pos = pos + 4;
+        let fcnt = codec::get_u32le(raw, pos) as i64;
+        pos = pos + 4;
+        if fcnt >= 0 && fcnt <= MAX_TABLES * MAX_FKS {
+            for _ in fcnt {
+                if pos + 17 > raw.len {
+                    buffer::unpin_page(bp, f, false);
+                    return cat, false;
+                }
+                let src_ti = codec::get_u32le(raw, pos) as i64; pos = pos + 4;
+                let src_ci = codec::get_u32le(raw, pos) as i64; pos = pos + 4;
+                let ref_ti = codec::get_u32le(raw, pos) as i64; pos = pos + 4;
+                let ref_ci = codec::get_u32le(raw, pos) as i64; pos = pos + 4;
+                let on_del = raw[pos]; pos = pos + 1;
+                if src_ti >= 0 && src_ti < cat.table_count && ref_ti >= 0 && ref_ti < cat.table_count {
+                    let fk_n = cat.tables[src_ti].fk_count;
+                    if fk_n < MAX_FKS && src_ci >= 0 && src_ci < cat.tables[src_ti].col_count && ref_ci >= 0 && ref_ci < cat.tables[ref_ti].col_count {
+                        cat.tables[src_ti].fks[fk_n] = ForeignKeyDef {
+                            col_idx: src_ci,
+                            ref_tbl_idx: ref_ti,
+                            ref_col_idx: ref_ci,
+                            on_delete: on_del,
+                        };
+                        cat.tables[src_ti].fk_count = fk_n + 1;
+                    }
                 }
             }
         }

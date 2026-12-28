@@ -2,6 +2,16 @@
 
 All notable changes to **LlamaDB** are documented in this file.
 
+## [Unreleased] (on top of v0.1.2.0)
+### Added
+- **Persistent `FOREIGN KEY` constraints (`REFERENCES parent(col) [ON DELETE RESTRICT | CASCADE | NO ACTION]` & table-level `FOREIGN KEY (col) REFERENCES ...`):**
+  - Backward-compatible `"FK01"` catalog serialization (`catalog.goose`) with active-table index remapping across dropped tables (up to 4 FKs per table).
+  - Full DDL validation (parent table/column existence, matching type, `PRIMARY KEY`/`UNIQUE` requirement).
+  - Referential enforcement on `INSERT`, `UPDATE` (both child invalid ref and parent key mutation that would orphan children), and `ON CONFLICT DO NOTHING`; `NULL` satisfies FK per SQL standard.
+  - Atomic two-phase **`ON DELETE RESTRICT`** and iterative multi-level **`ON DELETE CASCADE`** with cycle guard and full transaction `ROLLBACK` support.
+  - Blocks `DROP TABLE` and `TRUNCATE` on parent tables referenced by active FKs; emits `REFERENCES` / `ON DELETE CASCADE` in `DUMP`.
+  - Added integration suite `tests/integration/test_foreign_keys.py` (`make test-fk`).
+
 ## [0.1.2.0] — 2026-12-28
 ### Added
 - **Persistent secondary 300-way B+Tree index (`CREATE [UNIQUE] INDEX [IF NOT EXISTS] ... ON <table> (<int_or_text_col>);` & `DROP INDEX [IF EXISTS]`):**

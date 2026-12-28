@@ -680,6 +680,193 @@ fn sec_vals_match(a: const sql_ast::Value, b: const sql_ast::Value) -> bool {
     return false;
 }
 
+// --- FOREIGN KEY integrity helpers ---
+
+fn table_has_incoming_fk(db: Database&, parent_ti: i64) -> bool {
+    for i in db.cat.table_count {
+        if db.cat.tables[i].dropped { continue; }
+        for k in db.cat.tables[i].fk_count {
+            if db.cat.tables[i].fks[k].ref_tbl_idx == parent_ti {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn fk_value_exists(db: Database&, ref_ti: i64, ref_ci: i64, v: const sql_ast::Value) -> bool {
+    if ref_ti < 0 || ref_ti >= db.cat.table_count || db.cat.tables[ref_ti].dropped {
+        return false;
+    }
+    // O(log N) lookup when referencing an INT PRIMARY KEY or unique secondary index.
+    let ref_col = db.cat.tables[ref_ti].columns[ref_ci];
+    let is_int_pk = (ref_col.flags & catalog::FLAG_PRIMARY_KEY) != 0 && ref_col.col_type == catalog::COL_INT && v.kind == sql_ast::VAL_INT;
+    if is_int_pk {
+        let rp, rs, found = btree::search(db.bp, db.dm, db.cat.tables[ref_ti].index_root_page, v.int_val);
+        if found {
+            let f, fok = buffer::fetch_page(db.bp, db.dm, rp);
+            var hit = false;
+            if fok {
+                let raw, rok = page::get_tuple(buffer::frame_slice(db.bp, f), rs as i64);
+                if rok {
+                    let row, dok = decode_tuple(raw, db.cat.tables[ref_ti]);
+                    if dok && ref_ci < row.val_count && compare_values(row.values[ref_ci], v) == 0 {
+                        hit = true;
+                    }
+                }
+                buffer::unpin_page(db.bp, f, false);
+            }
+            if hit { return true; }
+        }
+    }
+    let is_u_sec = db.cat.tables[ref_ti].sec_idx_unique && db.cat.tables[ref_ti].sec_idx_root_page != 0 && db.cat.tables[ref_ti].sec_idx_col == ref_ci;
+    if is_u_sec {
+        let sk, sok = sec_key_from_val(v);
+        if sok {
+            let rp, rs, found = btree::search(db.bp, db.dm, db.cat.tables[ref_ti].sec_idx_root_page, sk);
+            if found {
+                let f, fok = buffer::fetch_page(db.bp, db.dm, rp);
+                var hit = false;
+                if fok {
+                    let raw, rok = page::get_tuple(buffer::frame_slice(db.bp, f), rs as i64);
+                    if rok {
+                        let row, dok = decode_tuple(raw, db.cat.tables[ref_ti]);
+                        if dok && ref_ci < row.val_count && compare_values(row.values[ref_ci], v) == 0 {
+                            hit = true;
+                        }
+                    }
+                    buffer::unpin_page(db.bp, f, false);
+                }
+                if hit { return true; }
+            }
+        }
+    }
+    // Fallback full live scan (handles row_id != pk_val and non-indexed UNIQUE columns).
+    let rows = load_table_rows(db, ref_ti);
+    for i in rows.len {
+        if ref_ci < rows[i].val_count && rows[i].values[ref_ci].kind != sql_ast::VAL_NULL {
+            if compare_values(rows[i].values[ref_ci], v) == 0 {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn fk_check_row(db: Database&, ti: i64, vals: const sql_ast::Value[:], cc: i64) -> const u8[:], bool {
+    for k in db.cat.tables[ti].fk_count {
+        let fk = db.cat.tables[ti].fks[k];
+        if fk.col_idx < 0 || fk.col_idx >= cc { continue; }
+        let v = vals[fk.col_idx];
+        if v.kind == sql_ast::VAL_NULL { continue; } // SQL standard: NULL satisfies FK
+        if !fk_value_exists(db, fk.ref_tbl_idx, fk.ref_col_idx, v) {
+            return "FOREIGN KEY constraint violation", false;
+        }
+    }
+    return "", true;
+}
+
+fn fk_has_referencing_child(db: Database&, parent_ti: i64, parent_ci: i64, v: const sql_ast::Value) -> bool {
+    if v.kind == sql_ast::VAL_NULL { return false; }
+    for ct in db.cat.table_count {
+        if db.cat.tables[ct].dropped { continue; }
+        for k in db.cat.tables[ct].fk_count {
+            let fk = db.cat.tables[ct].fks[k];
+            if fk.ref_tbl_idx == parent_ti && fk.ref_col_idx == parent_ci {
+                let crows = load_table_rows(db, ct);
+                for ri in crows.len {
+                    if fk.col_idx < crows[ri].val_count && crows[ri].values[fk.col_idx].kind != sql_ast::VAL_NULL {
+                        if compare_values(crows[ri].values[fk.col_idx], v) == 0 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+struct CascadeTarget {
+    tbl_idx: i64,
+    row_id: i64,
+    pg: u64,
+    slot: u64,
+}
+
+// Iterative two-phase FK RESTRICT check & CASCADE target collector (atomic, no partial deletes).
+fn fk_collect_cascade_deletes(
+    db: Database&,
+    root_ti: i64,
+    root_row_id: i64,
+    root_row: const Row,
+    out_targets: CascadeTarget[>..]&,
+) -> const u8[:], bool {
+    var q_ti: i64[>..] = [root_ti];
+    var q_rid: i64[>..] = [root_row_id];
+    var q_rows: Row[>..] = [root_row];
+    var head: i64 = 0;
+    while head < q_ti.len {
+        if head > 4096 {
+            return "FOREIGN KEY cascade depth/size limit exceeded", false;
+        }
+        let pti = q_ti[head];
+        let prow = q_rows[head];
+        head = head + 1;
+        for cti in db.cat.table_count {
+            if db.cat.tables[cti].dropped { continue; }
+            for k in db.cat.tables[cti].fk_count {
+                let fk = db.cat.tables[cti].fks[k];
+                if fk.ref_tbl_idx != pti || fk.ref_col_idx < 0 || fk.ref_col_idx >= prow.val_count {
+                    continue;
+                }
+                let pval = prow.values[fk.ref_col_idx];
+                if pval.kind == sql_ast::VAL_NULL { continue; }
+                var ckeys: i64[>..] = [];
+                var cpages: u64[>..] = [];
+                var cslots: u64[>..] = [];
+                btree::scan_range(db.bp, db.dm, db.cat.tables[cti].index_root_page, 0, 0x7FFFFFFFFFFFFFFF, ckeys, cpages, cslots);
+                for i in ckeys.len {
+                    let cf, cok = buffer::fetch_page(db.bp, db.dm, cpages[i]);
+                    if !cok { continue; }
+                    var matched_c = false;
+                    var crow = empty_row(ckeys[i]);
+                    let craw, crok = page::get_tuple(buffer::frame_slice(db.bp, cf), cslots[i] as i64);
+                    if crok {
+                        var cdok = false;
+                        crow, cdok = decode_tuple(craw, db.cat.tables[cti]);
+                        if cdok && fk.col_idx < crow.val_count && crow.values[fk.col_idx].kind != sql_ast::VAL_NULL {
+                            if compare_values(crow.values[fk.col_idx], pval) == 0 {
+                                matched_c = true;
+                            }
+                        }
+                    }
+                    buffer::unpin_page(db.bp, cf, false);
+                    if !matched_c { continue; }
+                    if fk.on_delete == catalog::FK_ON_DELETE_RESTRICT {
+                        return "FOREIGN KEY constraint violation (RESTRICT)", false;
+                    }
+                    // Avoid queueing the same target twice (handles cycles / multiple FKs to same parent).
+                    var seen = false;
+                    if cti == root_ti && ckeys[i] == root_row_id { seen = true; }
+                    for si in out_targets.len {
+                        if out_targets[si].tbl_idx == cti && out_targets[si].row_id == ckeys[i] {
+                            seen = true;
+                        }
+                    }
+                    if !seen {
+                        out_targets.push(CascadeTarget { tbl_idx: cti, row_id: ckeys[i], pg: cpages[i], slot: cslots[i] });
+                        q_ti.push(cti);
+                        q_rid.push(ckeys[i]);
+                        q_rows.push(crow);
+                    }
+                }
+            }
+        }
+    }
+    return "", true;
+}
+
 // Physical compaction: rewrites all live tuples of table `ti` into fresh heap pages
 // and rebuilds its B+Tree index root.
 fn vacuum_table(db: Database&, ti: i64) -> i64, i64, bool {
@@ -881,6 +1068,9 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         }
         let ti = catalog::find_table(db.cat, st.table_name[0..st.table_len]);
         if ti < 0 { return err_msg("table not found"); }
+        if table_has_incoming_fk(db, ti) {
+            return err_msg("cannot truncate table referenced by FOREIGN KEY");
+        }
         let new_root, rok = btree::create_tree(db.bp, db.dm);
         if !rok { return err_msg("failed to allocate B+Tree root page for TRUNCATE"); }
         db.cat.tables[ti].heap_first_page = 0;
@@ -1018,8 +1208,6 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         if db.cat.table_count >= catalog::MAX_TABLES {
             return err_msg("maximum table limit reached (64)");
         }
-        let idx_root, iok = btree::create_tree(db.bp, db.dm);
-        if !iok { return err_msg("failed to allocate B+Tree root page"); }
         var tbl = catalog::empty_table();
         tbl.name_len = catalog::copy_name(tbl.name[0..catalog::MAX_NAME], tname);
         tbl.col_count = st.col_spec_count;
@@ -1028,6 +1216,38 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             tbl.columns[i].col_type = st.col_specs[i].col_type;
             tbl.columns[i].flags = st.col_specs[i].flags;
         }
+        // Validate and attach FOREIGN KEY constraints.
+        for i in st.col_spec_count {
+            if !st.col_specs[i].has_fk { continue; }
+            if tbl.fk_count >= catalog::MAX_FKS {
+                return err_msg("too many FOREIGN KEY constraints on table (max 4)");
+            }
+            let rtname = st.col_specs[i].fk_table[0..st.col_specs[i].fk_table_len];
+            let rcname = st.col_specs[i].fk_col[0..st.col_specs[i].fk_col_len];
+            let ref_ti = catalog::find_table(db.cat, rtname);
+            if ref_ti < 0 {
+                return err_msg("FOREIGN KEY referenced table not found");
+            }
+            let ref_ci = catalog::find_column(db.cat.tables[ref_ti], rcname);
+            if ref_ci < 0 {
+                return err_msg("FOREIGN KEY referenced column not found");
+            }
+            if db.cat.tables[ref_ti].columns[ref_ci].col_type != tbl.columns[i].col_type {
+                return err_msg("FOREIGN KEY column type mismatch");
+            }
+            if (db.cat.tables[ref_ti].columns[ref_ci].flags & (catalog::FLAG_PRIMARY_KEY | catalog::FLAG_UNIQUE)) == 0 {
+                return err_msg("FOREIGN KEY must reference a PRIMARY KEY or UNIQUE column");
+            }
+            tbl.fks[tbl.fk_count] = catalog::ForeignKeyDef {
+                col_idx: i,
+                ref_tbl_idx: ref_ti,
+                ref_col_idx: ref_ci,
+                on_delete: st.col_specs[i].fk_on_delete,
+            };
+            tbl.fk_count = tbl.fk_count + 1;
+        }
+        let idx_root, iok = btree::create_tree(db.bp, db.dm);
+        if !iok { return err_msg("failed to allocate B+Tree root page"); }
         tbl.index_root_page = idx_root;
         tbl.next_row_id = 1;
         tbl.max_int_pk = 0;
@@ -1046,6 +1266,9 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         if ti < 0 {
             if st.if_exists { return ok_msg("DROP TABLE", 0); }
             return err_msg("table not found");
+        }
+        if table_has_incoming_fk(db, ti) {
+            return err_msg("cannot drop table referenced by FOREIGN KEY");
         }
         db.cat.tables[ti].dropped = true;
         catalog::save(db.cat, db.bp, db.dm);
@@ -1106,6 +1329,13 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
                 return ok_msg("INSERT 0 0", 0);
             }
             return err_msg(cerr);
+        }
+        if db.cat.tables[ti].fk_count > 0 {
+            let fkerr, fkok = fk_check_row(db, ti, row_vals[0..cc], cc);
+            if !fkok {
+                if st.on_conflict_nothing { return ok_msg("INSERT 0 0", 0); }
+                return err_msg(fkerr);
+            }
         }
 
         let scol_i = db.cat.tables[ti].sec_idx_col;
@@ -1568,38 +1798,70 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         var slots: u64[>..] = [];
         btree::scan_range(db.bp, db.dm, db.cat.tables[ti].index_root_page, 0, 0x7FFFFFFFFFFFFFFF, keys, pages, slots);
         let xmax = if db.tm.active { db.tm.current_tx_id } else { 1 };
-        var deleted: i64 = 0;
+        let has_in_fk = table_has_incoming_fk(db, ti);
+        var del_targets: CascadeTarget[>..] = [];
+        var cascade_targets: CascadeTarget[>..] = [];
         for i in keys.len {
             let f, ok = buffer::fetch_page(db.bp, db.dm, pages[i]);
             if !ok { continue; }
             var should_del = false;
+            var matched_row = empty_row(keys[i]);
             let raw, tok = page::get_tuple(buffer::frame_slice(db.bp, f), slots[i] as i64);
             if tok {
-                let row, dok = decode_tuple(raw, db.cat.tables[ti]);
-                if dok && match_where_schema(row, sch, st.where_clause) {
+                var dok = false;
+                matched_row, dok = decode_tuple(raw, db.cat.tables[ti]);
+                if dok && match_where_schema(matched_row, sch, st.where_clause) {
                     should_del = true;
                 }
             }
             buffer::unpin_page(db.bp, f, false);
             if should_del {
-                if mark_tuple_dead(db, pages[i], slots[i], xmax) {
-                    tx::push_undo(db.tm, tx::UndoEntry {
-                        kind: tx::UNDO_DELETE,
-                        tbl_idx: ti,
-                        row_id: keys[i],
-                        new_page: 0,
-                        new_slot: 0,
-                        old_page: pages[i],
-                        old_slot: slots[i],
-                    });
-                    var del_pl: u8[8] = [0; 8];
-                    codec::put_u64le(del_pl[0..8], 0, keys[i] as! u64);
-                    tx::log_op(db.tm, db.wm, wal::REC_DELETE, del_pl[0..8]);
-                    deleted = deleted + 1;
+                del_targets.push(CascadeTarget { tbl_idx: ti, row_id: keys[i], pg: pages[i], slot: slots[i] });
+                if has_in_fk {
+                    let fkerr, fkok = fk_collect_cascade_deletes(db, ti, keys[i], matched_row, cascade_targets);
+                    if !fkok {
+                        return err_msg(fkerr);
+                    }
                 }
             }
         }
-        if !db.tm.active && deleted > 0 {
+        var deleted: i64 = 0;
+        for i in cascade_targets.len {
+            let ct = cascade_targets[i];
+            if mark_tuple_dead(db, ct.pg, ct.slot, xmax) {
+                tx::push_undo(db.tm, tx::UndoEntry {
+                    kind: tx::UNDO_DELETE,
+                    tbl_idx: ct.tbl_idx,
+                    row_id: ct.row_id,
+                    new_page: 0,
+                    new_slot: 0,
+                    old_page: ct.pg,
+                    old_slot: ct.slot,
+                });
+                var cdel_pl: u8[8] = [0; 8];
+                codec::put_u64le(cdel_pl[0..8], 0, ct.row_id as! u64);
+                tx::log_op(db.tm, db.wm, wal::REC_DELETE, cdel_pl[0..8]);
+            }
+        }
+        for i in del_targets.len {
+            let dt = del_targets[i];
+            if mark_tuple_dead(db, dt.pg, dt.slot, xmax) {
+                tx::push_undo(db.tm, tx::UndoEntry {
+                    kind: tx::UNDO_DELETE,
+                    tbl_idx: dt.tbl_idx,
+                    row_id: dt.row_id,
+                    new_page: 0,
+                    new_slot: 0,
+                    old_page: dt.pg,
+                    old_slot: dt.slot,
+                });
+                var del_pl: u8[8] = [0; 8];
+                codec::put_u64le(del_pl[0..8], 0, dt.row_id as! u64);
+                tx::log_op(db.tm, db.wm, wal::REC_DELETE, del_pl[0..8]);
+                deleted = deleted + 1;
+            }
+        }
+        if !db.tm.active && (deleted > 0 || cascade_targets.len > 0) {
             buffer::flush_all(db.bp, db.dm);
             wal::sync(db.wm);
         }
@@ -1663,11 +1925,25 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             }
             buffer::unpin_page(db.bp, f, false);
             if matched {
+                let old_row = new_row;
                 for s in st.set_count {
                     new_row.values[set_idxs[s]] = set_vals[s];
                 }
                 let cerr, cok = check_constraints(db, ti, new_row.values[0..new_row.val_count], keys[i]);
                 if !cok { return err_msg(cerr); }
+                if db.cat.tables[ti].fk_count > 0 {
+                    let fkerr, fkok = fk_check_row(db, ti, new_row.values[0..new_row.val_count], new_row.val_count);
+                    if !fkok { return err_msg(fkerr); }
+                }
+                // Guard parent key updates that would orphan child FK rows.
+                for s in st.set_count {
+                    let sci_u = set_idxs[s];
+                    if sci_u < old_row.val_count && compare_values(old_row.values[sci_u], new_row.values[sci_u]) != 0 {
+                        if fk_has_referencing_child(db, ti, sci_u, old_row.values[sci_u]) {
+                            return err_msg("FOREIGN KEY constraint violation (referenced by child rows)");
+                        }
+                    }
+                }
                 let scol_up = db.cat.tables[ti].sec_idx_col;
                 if db.cat.tables[ti].sec_idx_unique && db.cat.tables[ti].sec_idx_root_page != 0 && scol_up >= 0 && scol_up < new_row.val_count {
                     let sk_u, sk_uok = sec_key_from_val(new_row.values[scol_up]);
@@ -1976,6 +2252,22 @@ fn try_fast_insert(db: Database&, sql: const u8[:]) -> QueryResult, bool {
             had_err = true;
             batch_err.append(cerr);
             break;
+        }
+        if db.cat.tables[ti].fk_count > 0 {
+            let fkerr, fkok = fk_check_row(db, ti, row_vals[0..cc], cc);
+            if !fkok {
+                if inserted == 0 {
+                    var peek = pos;
+                    fp_skip_ws(sql, peek);
+                    if fp_eat_kw(sql, peek, "ON") {
+                        fall_back = true;
+                        break;
+                    }
+                }
+                had_err = true;
+                batch_err.append(fkerr);
+                break;
+            }
         }
 
         let scol_chk = db.cat.tables[ti].sec_idx_col;
@@ -2413,6 +2705,7 @@ fn try_fast_pk_delete(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     if !tok { return err_msg(""), false; }
     let ti = catalog::find_table(db.cat, sql[t0..t1]);
     if ti < 0 { return err_msg(""), false; }
+    if table_has_incoming_fk(db, ti) { return err_msg(""), false; }
     if !fp_eat_kw(sql, pos, "WHERE") { return err_msg(""), false; }
     let w0, w1, wok = fp_read_ident(sql, pos);
     if !wok { return err_msg(""), false; }
@@ -2480,6 +2773,7 @@ fn try_fast_pk_update(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     if !tok { return err_msg(""), false; }
     let ti = catalog::find_table(db.cat, sql[t0..t1]);
     if ti < 0 { return err_msg(""), false; }
+    if db.cat.tables[ti].fk_count > 0 || table_has_incoming_fk(db, ti) { return err_msg(""), false; }
     if !fp_eat_kw(sql, pos, "SET") { return err_msg(""), false; }
     let s0, s1, sok = fp_read_ident(sql, pos);
     if !sok { return err_msg(""), false; }
@@ -2752,6 +3046,20 @@ fn try_pg_compat(db: Database&, sql: const u8[:]) -> QueryResult, bool {
                 else {
                     if (col.flags & catalog::FLAG_UNIQUE) != 0 { ddl.append(" UNIQUE"); }
                     if (col.flags & catalog::FLAG_NOT_NULL) != 0 { ddl.append(" NOT NULL"); }
+                }
+                for fk_i in db.cat.tables[ti].fk_count {
+                    let fk = db.cat.tables[ti].fks[fk_i];
+                    if fk.col_idx == c && fk.ref_tbl_idx >= 0 && fk.ref_tbl_idx < db.cat.table_count && !db.cat.tables[fk.ref_tbl_idx].dropped {
+                        ddl.append(" REFERENCES ");
+                        ddl.append(db.cat.tables[fk.ref_tbl_idx].name[0..db.cat.tables[fk.ref_tbl_idx].name_len]);
+                        ddl.push('(');
+                        let rc = db.cat.tables[fk.ref_tbl_idx].columns[fk.ref_col_idx];
+                        ddl.append(rc.name[0..rc.name_len]);
+                        ddl.push(')');
+                        if fk.on_delete == catalog::FK_ON_DELETE_CASCADE {
+                            ddl.append(" ON DELETE CASCADE");
+                        }
+                    }
                 }
             }
             ddl.append(");");

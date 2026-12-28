@@ -109,6 +109,12 @@ struct ColSpec {
     name_len: i64,
     col_type: u8,
     flags: u8,
+    has_fk: bool,
+    fk_table: u8[64],
+    fk_table_len: i64,
+    fk_col: u8[64],
+    fk_col_len: i64,
+    fk_on_delete: u8,
 }
 
 struct Statement {
@@ -216,7 +222,18 @@ fn empty_set_assign() -> SetAssign {
 }
 
 fn empty_col_spec() -> ColSpec {
-    return ColSpec { name: [0; 64], name_len: 0, col_type: 0, flags: 0 };
+    return ColSpec {
+        name: [0; 64],
+        name_len: 0,
+        col_type: 0,
+        flags: 0,
+        has_fk: false,
+        fk_table: [0; 64],
+        fk_table_len: 0,
+        fk_col: [0; 64],
+        fk_col_len: 0,
+        fk_on_delete: 0,
+    };
 }
 
 fn empty_stmt() -> Statement {
