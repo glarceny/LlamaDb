@@ -1330,9 +1330,9 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             res.col_count = 1;
             if st.agg_kind != sql_ast::AGG_NONE {
                 res.col_names[1].len = catalog::copy_name(res.col_names[1].data[0..64], agg_col_label(st.agg_kind));
-                res.col_types[1] = if st.agg_kind == sql_ast::AGG_MIN || st.agg_kind == sql_ast::AGG_MAX {
-                    sch.col_types[agg_idx]
-                } else { catalog::COL_INT };
+                res.col_types[1] = if st.agg_kind == sql_ast::AGG_COUNT_STAR || st.agg_kind == sql_ast::AGG_COUNT {
+                    catalog::COL_INT
+                } else { sch.col_types[agg_idx] };
                 res.col_count = 2;
             }
             var seen_keys: sql_ast::Value[>..] = [];
@@ -1405,9 +1405,9 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         if st.agg_kind != sql_ast::AGG_NONE {
             res.col_count = 1;
             res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], agg_col_label(st.agg_kind));
-            res.col_types[0] = if st.agg_kind == sql_ast::AGG_MIN || st.agg_kind == sql_ast::AGG_MAX {
-                sch.col_types[agg_idx]
-            } else { catalog::COL_INT };
+            res.col_types[0] = if st.agg_kind == sql_ast::AGG_COUNT_STAR || st.agg_kind == sql_ast::AGG_COUNT {
+                catalog::COL_INT
+            } else { sch.col_types[agg_idx] };
             var arow = empty_row(1);
             arow.values[0] = compute_agg_value(combined[0..combined.len], st.agg_kind, agg_idx);
             arow.val_count = 1;
@@ -1536,14 +1536,24 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         if ti < 0 { return err_msg("table not found"); }
         var sch = build_single_schema(db.cat.tables[ti]);
         var set_idxs: i64[16] = [0; 16];
+        var set_vals: sql_ast::Value[16] = [sql_ast::null_value(); 16];
         for s in st.set_count {
             let si = catalog::find_column(db.cat.tables[ti], st.set_assigns[s].col_name[0..st.set_assigns[s].col_len]);
             if si < 0 { return err_msg("unknown column in SET clause"); }
-            let sv = st.set_assigns[s].val;
-            if sv.kind != sql_ast::VAL_NULL && sv.kind != db.cat.tables[ti].columns[si].col_type {
+            var sv = st.set_assigns[s].val;
+            let ct = db.cat.tables[ti].columns[si].col_type;
+            if ct == catalog::COL_FLOAT && sv.kind == sql_ast::VAL_INT {
+                sv = sql_ast::float_value(sv.int_val);
+            }
+            let tmatch = (ct == catalog::COL_INT && sv.kind == sql_ast::VAL_INT)
+                || (ct == catalog::COL_TEXT && sv.kind == sql_ast::VAL_TEXT)
+                || (ct == catalog::COL_BOOL && sv.kind == sql_ast::VAL_BOOL)
+                || (ct == catalog::COL_FLOAT && sv.kind == sql_ast::VAL_FLOAT);
+            if sv.kind != sql_ast::VAL_NULL && !tmatch {
                 return err_msg("type mismatch in SET clause");
             }
             set_idxs[s] = si;
+            set_vals[s] = sv;
         }
         if st.where_clause.has_where {
             for p in st.where_clause.pred_count {
@@ -1578,7 +1588,7 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             buffer::unpin_page(db.bp, f, false);
             if matched {
                 for s in st.set_count {
-                    new_row.values[set_idxs[s]] = st.set_assigns[s].val;
+                    new_row.values[set_idxs[s]] = set_vals[s];
                 }
                 let cerr, cok = check_constraints(db, ti, new_row.values[0..new_row.val_count], keys[i]);
                 if !cok { return err_msg(cerr); }
@@ -1709,6 +1719,36 @@ fn fp_read_int(s: const u8[:], pos: i64&) -> i64, bool {
     return val, true;
 }
 
+fn fp_read_float(s: const u8[:], pos: i64&) -> f64, bool {
+    fp_skip_ws(s, pos);
+    if pos >= s.len { return 0.0, false; }
+    var neg = false;
+    if s[pos] == '-' {
+        neg = true;
+        pos = pos + 1;
+    }
+    if pos >= s.len || s[pos] < '0' || s[pos] > '9' { return 0.0, false; }
+    var fval: f64 = 0.0;
+    while pos < s.len && s[pos] >= '0' && s[pos] <= '9' {
+        let d: i64 = s[pos] - '0';
+        fval = fval * 10.0 + d;
+        pos = pos + 1;
+    }
+    if pos + 1 < s.len && s[pos] == '.' && s[pos + 1] >= '0' && s[pos + 1] <= '9' {
+        pos = pos + 1;
+        var scale: f64 = 0.1;
+        while pos < s.len && s[pos] >= '0' && s[pos] <= '9' {
+            let d: i64 = s[pos] - '0';
+            fval = fval + d * scale;
+            scale = scale * 0.1;
+            pos = pos + 1;
+        }
+    }
+    if pos < s.len && (fp_is_ident_start(s[pos]) || s[pos] == '.') { return 0.0, false; }
+    if neg { fval = 0.0 - fval; }
+    return fval, true;
+}
+
 // Fast zero-alloc INSERT supporting BOTH single-row and multi-row batches:
 //   INSERT INTO t VALUES (1, 'a', 10), (2, 'b', NULL), ...;
 // Strictly atomic: if a later tuple violates a constraint or syntax fails,
@@ -1768,6 +1808,11 @@ fn try_fast_insert(db: Database&, sql: const u8[:]) -> QueryResult, bool {
                 if !iok { tuple_ok = false; break; }
                 row_vals[c].kind = sql_ast::VAL_INT;
                 row_vals[c].int_val = iv;
+            } else if ct == catalog::COL_FLOAT {
+                let fv, fok = fp_read_float(sql, pos);
+                if !fok { tuple_ok = false; break; }
+                row_vals[c].kind = sql_ast::VAL_FLOAT;
+                row_vals[c].float_val = fv;
             } else if ct == catalog::COL_TEXT {
                 if sql[pos] != '\'' { tuple_ok = false; break; }
                 pos = pos + 1;
@@ -2295,6 +2340,11 @@ fn try_fast_pk_update(db: Database&, sql: const u8[:]) -> QueryResult, bool {
         if !iok { return err_msg(""), false; }
         new_val.kind = sql_ast::VAL_INT;
         new_val.int_val = iv;
+    } else if ct == catalog::COL_FLOAT {
+        let fv, fok = fp_read_float(sql, pos);
+        if !fok { return err_msg(""), false; }
+        new_val.kind = sql_ast::VAL_FLOAT;
+        new_val.float_val = fv;
     } else if ct == catalog::COL_TEXT {
         if sql[pos] != '\'' { return err_msg(""), false; }
         pos = pos + 1;

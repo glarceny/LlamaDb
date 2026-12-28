@@ -116,6 +116,10 @@ fn open(path: const u8[:]) -> DiskManager, bool {
         return dm, false;
     }
     dm.next_page_id = codec::get_u64le(hdr[0..page::PAGE_SIZE], OFF_NEXT_PAGE);
+    if dm.next_page_id == 0 {
+        pal_io::file_close(fd);
+        return dm, false;
+    }
     dm.catalog_root_page = codec::get_u64le(hdr[0..page::PAGE_SIZE], OFF_CATALOG_ROOT);
     dm.last_checkpoint_lsn = codec::get_u64le(hdr[0..page::PAGE_SIZE], OFF_CHECKPOINT_LSN);
     dm.is_open = true;

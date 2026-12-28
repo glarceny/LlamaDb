@@ -89,7 +89,10 @@ test-security: build-server
 test-real: build-server
 	python3 tests/integration/test_real_workload.py
 
-test: test-storage test-v0010 test-advanced test-v2 test-v3 test-v4 test-pgwire test-security test-real
+test-float: build-server
+	python3 tests/integration/test_float_and_audit.py
+
+test: test-storage test-v0010 test-advanced test-v2 test-v3 test-v4 test-pgwire test-security test-real test-float
 
 clean:
 	rm -rf $(BUILD_DIR)

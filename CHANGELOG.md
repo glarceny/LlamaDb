@@ -19,6 +19,12 @@ All notable changes to **LlamaDB** are documented in this file.
 ### Performance
 - **O(log N) fast-path PK `UPDATE` & `DELETE`:** Added `try_fast_pk_update()` and `try_fast_pk_delete()` bypassing full-table scans and the 38 KB `Statement` struct, completing the full zero-alloc OLTP CRUD fast-path quad (`INSERT`, `SELECT`, `UPDATE`, `DELETE`, `AGG`).
 
+### Fixed
+- **`UPDATE` on `FLOAT64` columns (slow & fast path):** Fixed type check mismatch (`COL_FLOAT=4` vs `VAL_FLOAT=5`) and added `INT`→`FLOAT` coercion in `STMT_UPDATE` and `try_fast_pk_update()`.
+- **`SUM`/`AVG` PG Wire OID for `FLOAT64` columns:** Both ungrouped and `GROUP BY` `SUM`/`AVG` now report `OID_FLOAT8` (`701`) instead of `OID_INT8` (`20`), preventing driver parse crashes.
+- **Fast-path `FLOAT64` support:** Added `fp_read_float()` so single/multi-row batch `INSERT` and O(log N) PK `UPDATE` execute on the zero-alloc fast path for `FLOAT` columns.
+- **Page 0 overwrite guard:** `disk::open()` rejects corrupted headers with `next_page_id == 0`.
+
 ### Security
 - **DDL-in-TX integrity guard:** Rejected `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE ADD COLUMN`, `ALTER TABLE RENAME TO`, `TRUNCATE`, and `VACUUM` inside active `BEGIN` transactions so irreversible catalog mutations can never bypass `ROLLBACK`.
 - **`SCRAM-SHA-256` brute-force backoff:** Added `pal_sleep_ms()` (`poll(NULL, 0, ms)`) sleeping 250 ms on failed authentication attempts.
