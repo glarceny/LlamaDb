@@ -2309,6 +2309,121 @@ fn try_fast_pk_update(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     return ok_msg("UPDATE 1", 1), true;
 }
 
+fn fp_contains_ci(hay: const u8[:], needle: const u8[:]) -> bool {
+    if needle.len == 0 || needle.len > hay.len { return false; }
+    var i: i64 = 0;
+    while i + needle.len <= hay.len {
+        var ok_m = true;
+        for j in needle.len {
+            var a = hay[i + j];
+            if a >= 'a' && a <= 'z' { a = a - 32; }
+            var b = needle[j];
+            if b >= 'a' && b <= 'z' { b = b - 32; }
+            if a != b { ok_m = false; break; }
+        }
+        if ok_m { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn single_text_res(col_name: const u8[:], val: const u8[:]) -> QueryResult {
+    var res = ok_msg("SELECT 1", 1);
+    res.col_count = 1;
+    res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], col_name);
+    res.col_types[0] = catalog::COL_TEXT;
+    var r = empty_row(1);
+    var v = sql_ast::empty_value();
+    v.kind = sql_ast::VAL_TEXT;
+    v.text_len = catalog::copy_name(v.text[0..sql_ast::MAX_TEXT], val);
+    r.values[0] = v;
+    r.val_count = 1;
+    res.rows.push(r);
+    return res;
+}
+
+// Lightweight compatibility handler for standard PostgreSQL drivers, ORMs,
+// connection pools (PgBouncer/psycopg/pgx/Prisma/DBeaver), and psql introspection.
+fn try_pg_compat(db: Database&, sql: const u8[:]) -> QueryResult, bool {
+    var pos: i64 = 0;
+    if fp_eat_kw(sql, pos, "RESET") {
+        return ok_msg("RESET", 0), true;
+    }
+    if fp_eat_kw(sql, pos, "DISCARD") {
+        return ok_msg("DISCARD ALL", 0), true;
+    }
+    pos = 0;
+    if fp_eat_kw(sql, pos, "SHOW") {
+        if fp_eat_kw(sql, pos, "SERVER_VERSION") {
+            return single_text_res("server_version", "16.0 (LlamaDB 0.1.1.0)"), true;
+        }
+        if fp_eat_kw(sql, pos, "SERVER_ENCODING") {
+            return single_text_res("server_encoding", "UTF8"), true;
+        }
+        if fp_eat_kw(sql, pos, "CLIENT_ENCODING") {
+            return single_text_res("client_encoding", "UTF8"), true;
+        }
+        if fp_eat_kw(sql, pos, "TRANSACTION_ISOLATION") {
+            return single_text_res("transaction_isolation", "read committed"), true;
+        }
+        if fp_eat_kw(sql, pos, "SEARCH_PATH") {
+            return single_text_res("search_path", "public"), true;
+        }
+        if fp_eat_kw(sql, pos, "STANDARD_CONFORMING_STRINGS") {
+            return single_text_res("standard_conforming_strings", "on"), true;
+        }
+        return err_msg(""), false;
+    }
+    pos = 0;
+    if fp_eat_kw(sql, pos, "SELECT") {
+        if fp_eat_kw(sql, pos, "CURRENT_DATABASE") {
+            fp_skip_ws(sql, pos);
+            if pos + 2 <= sql.len && sql[pos] == '(' && sql[pos + 1] == ')' {
+                return single_text_res("current_database", "llamadb"), true;
+            }
+        }
+        pos = 0;
+        fp_eat_kw(sql, pos, "SELECT");
+        if fp_eat_kw(sql, pos, "CURRENT_SCHEMA") {
+            fp_skip_ws(sql, pos);
+            if pos + 2 <= sql.len && sql[pos] == '(' && sql[pos + 1] == ')' {
+                return single_text_res("current_schema", "public"), true;
+            }
+        }
+        pos = 0;
+        fp_eat_kw(sql, pos, "SELECT");
+        if fp_eat_kw(sql, pos, "CURRENT_USER") {
+            return single_text_res("current_user", "llamadb"), true;
+        }
+        if fp_contains_ci(sql, "PG_CATALOG.PG_TABLES") || fp_contains_ci(sql, "INFORMATION_SCHEMA.TABLES") {
+            var res = ok_msg("SELECT", 0);
+            res.col_count = 3;
+            res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "schemaname");
+            res.col_names[1].len = catalog::copy_name(res.col_names[1].data[0..64], "tablename");
+            res.col_names[2].len = catalog::copy_name(res.col_names[2].data[0..64], "tableowner");
+            res.col_types[0] = catalog::COL_TEXT;
+            res.col_types[1] = catalog::COL_TEXT;
+            res.col_types[2] = catalog::COL_TEXT;
+            for i in db.cat.table_count {
+                if db.cat.tables[i].dropped { continue; }
+                var r = empty_row(i);
+                var v0 = sql_ast::empty_value(); v0.kind = sql_ast::VAL_TEXT;
+                v0.text_len = catalog::copy_name(v0.text[0..sql_ast::MAX_TEXT], "public");
+                var v1 = sql_ast::empty_value(); v1.kind = sql_ast::VAL_TEXT;
+                v1.text_len = catalog::copy_name(v1.text[0..sql_ast::MAX_TEXT], db.cat.tables[i].name[0..db.cat.tables[i].name_len]);
+                var v2 = sql_ast::empty_value(); v2.kind = sql_ast::VAL_TEXT;
+                v2.text_len = catalog::copy_name(v2.text[0..sql_ast::MAX_TEXT], "llamadb");
+                r.values[0] = v0; r.values[1] = v1; r.values[2] = v2;
+                r.val_count = 3;
+                res.rows.push(r);
+            }
+            res.affected = res.rows.len;
+            return res, true;
+        }
+    }
+    return err_msg(""), false;
+}
+
 fn execute_sql(db: Database&, sql: const u8[:]) -> QueryResult {
     if sql.len > 6 {
         let c0 = sql[0];
@@ -2317,6 +2432,8 @@ fn execute_sql(db: Database&, sql: const u8[:]) -> QueryResult {
             if hit { return r; }
             let ra, ahit = try_fast_agg(db, sql);
             if ahit { return ra; }
+            let rc, chit = try_pg_compat(db, sql);
+            if chit { return rc; }
         } else if c0 == 'I' || c0 == 'i' {
             let r, hit = try_fast_insert(db, sql);
             if hit { return r; }
@@ -2324,8 +2441,13 @@ fn execute_sql(db: Database&, sql: const u8[:]) -> QueryResult {
             let r, hit = try_fast_pk_update(db, sql);
             if hit { return r; }
         } else if c0 == 'D' || c0 == 'd' {
+            let rc, chit = try_pg_compat(db, sql);
+            if chit { return rc; }
             let r, hit = try_fast_pk_delete(db, sql);
             if hit { return r; }
+        } else if c0 == 'R' || c0 == 'r' {
+            let rc, chit = try_pg_compat(db, sql);
+            if chit { return rc; }
         }
     }
     let st, err, ok = sql_parser::parse(sql);
