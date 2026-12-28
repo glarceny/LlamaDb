@@ -2,7 +2,7 @@
 
 An experimental, open-source relational database management system (RDBMS) built from scratch in **[Goose](https://github.com/aardappel/goose)** — a memory-safe, zero-GC systems programming language with flat, stack/arena-oriented data structures.
 
-> **Status:** Early-stage / experimental (`v0.1.2.0`). Built for systems research, learning database internals, local prototyping, and testing Goose on real storage/networking workloads. **Not recommended for production internet-facing deployments.**
+> **Status:** Early-stage / experimental (`v0.1.3.0`). Built for systems research, learning database internals, local prototyping, and testing Goose on real storage/networking workloads. **Not recommended for production internet-facing deployments.**
 
 ---
 

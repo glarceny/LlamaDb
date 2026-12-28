@@ -100,7 +100,7 @@ fn run_dot_command(db: sql_exec::Database&, cmd: const u8[:]) -> bool {
         return true;
     }
     if catalog::str_eq(cmd, ".stats") {
-        print("LlamaDB v0.1.2.0");
+        print("LlamaDB v0.1.3.0");
         print("  page_size:     ", page::PAGE_SIZE, " bytes");
         print("  next_page_id:  ", db.dm.next_page_id);
         print("  catalog_root:  ", db.dm.catalog_root_page);
@@ -118,7 +118,7 @@ fn run_dot_command(db: sql_exec::Database&, cmd: const u8[:]) -> bool {
 fn main() {
     let argv = args();
     if argv.len < 2 {
-        print("LlamaDB v0.1.2.0 — llamasql CLI");
+        print("LlamaDB v0.1.3.0 — llamasql CLI");
         print("Usage: llamasql <db_path> [-c \"SQL\"]");
         return;
     }
@@ -136,7 +136,7 @@ fn main() {
         return;
     }
 
-    print("LlamaDB v0.1.2.0 (", db_path, ")");
+    print("LlamaDB v0.1.3.0 (", db_path, ")");
     print("Type .help for commands, .quit to exit.");
     var line: u8[>..] = [];
     while true {

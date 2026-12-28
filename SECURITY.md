@@ -1,6 +1,6 @@
 # Security Policy
 
-LlamaDB (`v0.1.2.0`) is an **early-stage / experimental** relational database engine written in Goose. It is **not yet recommended for critical production workloads storing sensitive regulated data**, though it implements strong foundational security controls.
+LlamaDB (`v0.1.3.0`) is an **early-stage / experimental** relational database engine written in Goose. It is **not yet recommended for critical production workloads storing sensitive regulated data**, though it implements strong foundational security controls.
 
 ## Implemented Security Controls
 - **Transport Encryption:** Native OpenSSL **TLS 1.2/1.3** (`--ssl-cert <pem> --ssl-key <pem>`), minimum TLS 1.2 enforced, `SIGPIPE`-safe abrupt disconnect handling, tested against `/usr/bin/psql sslmode=require` (`TLSv1.3`, `TLS_AES_256_GCM_SHA384`).
@@ -22,7 +22,8 @@ LlamaDB (`v0.1.2.0`) is an **early-stage / experimental** relational database en
 - **Data Integrity:** Mandatory Castagnoli **CRC32C** checksums on every 8 KB page (sealed on flush, verified on disk read) and every WAL record.
 
 ## Known Security Limitations
-- Single shared server password (`LLAMADB_PASSWORD`); no multi-user RBAC (`CREATE ROLE`, `GRANT`/`REVOKE`, Row-Level Security).
+- Role passwords stored in the `0600` owner-only catalog (`"ROL1"`) are not yet stored as salted SCRAM verifiers (`StoredKey`/`ServerKey`).
+- RBAC privileges are global across tables (no per-table ACL or Row-Level Security yet).
 - No certificate-based client mTLS enforcement yet.
 - No automated security audit or fuzzing campaign completed yet.
 - No full ARIES redo/undo replay for mid-transaction crashes.

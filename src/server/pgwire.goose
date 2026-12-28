@@ -460,7 +460,7 @@ fn handle_startup(
             out_is_super = true;
         }
         if !send_auth_ok(cfd) { return false; }
-        if !send_param_status(cfd, "server_version", "16.0 (LlamaDB 0.1.2.0)") { return false; }
+        if !send_param_status(cfd, "server_version", "16.0 (LlamaDB 0.1.3.0)") { return false; }
         if !send_param_status(cfd, "client_encoding", "UTF8") { return false; }
         if !send_param_status(cfd, "standard_conforming_strings", "on") { return false; }
         var sec_buf: u8[4] = [0; 4];

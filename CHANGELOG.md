@@ -2,7 +2,7 @@
 
 All notable changes to **LlamaDB** are documented in this file.
 
-## [Unreleased] (on top of v0.1.2.0)
+## [0.1.3.0] — 2026-12-28
 ### Added
 - **Persistent Multi-User RBAC (`CREATE/ALTER/DROP ROLE`, `GRANT/REVOKE`, `"ROL1"` catalog):**
   - Supports up to 16 persistent roles (`SUPERUSER`/`NOSUPERUSER`, `LOGIN`/`NOLOGIN`, per-role `PASSWORD`, and `SELECT`/`INSERT`/`UPDATE`/`DELETE`/`ALL` privilege bitmask) saved in backward-compatible `"ROL1"` (`0x314C4F52`) catalog trailer.
