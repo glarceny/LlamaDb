@@ -3704,6 +3704,21 @@ fn parse_priv_mask(sql: const u8[:], pos: i64&) -> u8, bool {
     return mask, true;
 }
 
+fn set_role_scram_verifier(rl: catalog::RoleDef&, pw: const u8[:]) -> bool {
+    if pw.len == 0 || pw.len > 64 { return false; }
+    if pal_crypto::random_bytes(rl.salt[0..16]) != 16 { return false; }
+    let iters: i32 = 4096;
+    var salted: u8[32] = [0; 32];
+    var client_key: u8[32] = [0; 32];
+    if pal_crypto::pbkdf2_sha256(pw, rl.salt[0..16], iters, salted[0..32]) != 32 { return false; }
+    if pal_crypto::hmac_sha256(salted[0..32], "Client Key", client_key[0..32]) != 32 { return false; }
+    if pal_crypto::sha256(client_key[0..32], rl.stored_key[0..32]) != 32 { return false; }
+    if pal_crypto::hmac_sha256(salted[0..32], "Server Key", rl.server_key[0..32]) != 32 { return false; }
+    rl.iters = iters as u32;
+    rl.has_verifier = true;
+    return true;
+}
+
 fn try_exec_rbac_ddl(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     var pos: i64 = 0;
     if fp_eat_kw(sql, pos, "CREATE") {
@@ -3737,8 +3752,8 @@ fn try_exec_rbac_ddl(db: Database&, sql: const u8[:]) -> QueryResult, bool {
                 pos = pos + 1;
                 let p0 = pos;
                 while pos < sql.len && sql[pos] != '\'' { pos = pos + 1; }
-                if pos >= sql.len || pos - p0 > 64 { return err_msg("invalid password literal"), true; }
-                rl.password_len = catalog::copy_name(rl.password[0..64], sql[p0..pos]);
+                if pos >= sql.len || pos - p0 == 0 || pos - p0 > 64 { return err_msg("invalid password literal (must be 1..64 bytes)"), true; }
+                if !set_role_scram_verifier(rl, sql[p0..pos]) { return err_msg("failed to derive SCRAM-SHA-256 verifier"), true; }
                 pos = pos + 1;
             } else {
                 return err_msg("unexpected option in CREATE ROLE"), true;
@@ -3774,8 +3789,8 @@ fn try_exec_rbac_ddl(db: Database&, sql: const u8[:]) -> QueryResult, bool {
                 pos = pos + 1;
                 let p0 = pos;
                 while pos < sql.len && sql[pos] != '\'' { pos = pos + 1; }
-                if pos >= sql.len || pos - p0 > 64 { return err_msg("invalid password literal"), true; }
-                db.cat.roles[ridx].password_len = catalog::copy_name(db.cat.roles[ridx].password[0..64], sql[p0..pos]);
+                if pos >= sql.len || pos - p0 == 0 || pos - p0 > 64 { return err_msg("invalid password literal (must be 1..64 bytes)"), true; }
+                if !set_role_scram_verifier(db.cat.roles[ridx], sql[p0..pos]) { return err_msg("failed to derive SCRAM-SHA-256 verifier"), true; }
                 pos = pos + 1;
             } else {
                 return err_msg("unexpected option in ALTER ROLE"), true;

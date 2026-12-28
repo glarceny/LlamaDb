@@ -25,8 +25,12 @@ let PRIV_ALL: u8 = 15;
 struct RoleDef {
     name: u8[64],
     name_len: i64,
-    password: u8[64],
-    password_len: i64,
+    // RFC 5802 / 7677 SCRAM-SHA-256 verifier (zero plaintext password stored at rest).
+    salt: u8[16],
+    stored_key: u8[32],
+    server_key: u8[32],
+    iters: u32,
+    has_verifier: bool,
     is_superuser: bool,
     can_login: bool,
     privs: u8,
@@ -94,8 +98,11 @@ fn empty_role() -> RoleDef {
     return RoleDef {
         name: [0; 64],
         name_len: 0,
-        password: [0; 64],
-        password_len: 0,
+        salt: [0; 16],
+        stored_key: [0; 32],
+        server_key: [0; 32],
+        iters: 4096,
+        has_verifier: false,
         is_superuser: false,
         can_login: true,
         privs: 0,
@@ -328,9 +335,9 @@ fn save(cat: Catalog&, bp: buffer::BufferPool&, dm: disk::DiskManager&) -> bool 
         }
     }
 
-    // Backward-compatible RBAC roles section tagged with magic "ROL1" (0x314C4F52).
+    // Backward-compatible RBAC roles section with SCRAM-SHA-256 verifiers ("ROL2" = 0x324C4F52).
     if cat.role_count > 0 {
-        codec::put_u32le(tmp4[0..4], 0, 0x314C4F52);
+        codec::put_u32le(tmp4[0..4], 0, 0x324C4F52);
         for k in 4 { payload.push(tmp4[k]); }
         codec::put_u32le(tmp4[0..4], 0, cat.role_count as u32);
         for k in 4 { payload.push(tmp4[k]); }
@@ -339,12 +346,15 @@ fn save(cat: Catalog&, bp: buffer::BufferPool&, dm: disk::DiskManager&) -> bool 
             codec::put_u32le(tmp4[0..4], 0, rl.name_len as u32);
             for b in 4 { payload.push(tmp4[b]); }
             for b in rl.name_len { payload.push(rl.name[b]); }
-            codec::put_u32le(tmp4[0..4], 0, rl.password_len as u32);
+            codec::put_u32le(tmp4[0..4], 0, rl.iters);
             for b in 4 { payload.push(tmp4[b]); }
-            for b in rl.password_len { payload.push(rl.password[b]); }
+            for b in 16 { payload.push(rl.salt[b]); }
+            for b in 32 { payload.push(rl.stored_key[b]); }
+            for b in 32 { payload.push(rl.server_key[b]); }
             var rflags: u8 = 0;
             if rl.is_superuser { rflags = rflags | 1; }
             if rl.can_login { rflags = rflags | 2; }
+            if rl.has_verifier { rflags = rflags | 4; }
             payload.push(rflags);
             payload.push(rl.privs);
         }
@@ -497,8 +507,8 @@ fn load(bp: buffer::BufferPool&, dm: disk::DiskManager&) -> Catalog, bool {
             }
         }
     }
-    // Optional backward-compatible RBAC roles section ("ROL1").
-    if pos + 8 <= raw.len && codec::get_u32le(raw, pos) == 0x314C4F52 {
+    // Optional RBAC roles section ("ROL2" with SCRAM-SHA-256 verifiers).
+    if pos + 8 <= raw.len && codec::get_u32le(raw, pos) == 0x324C4F52 {
         pos = pos + 4;
         let rcnt = codec::get_u32le(raw, pos) as i64;
         pos = pos + 4;
@@ -506,23 +516,25 @@ fn load(bp: buffer::BufferPool&, dm: disk::DiskManager&) -> Catalog, bool {
             for _ in rcnt {
                 if pos + 4 > raw.len { break; }
                 let rnlen = codec::get_u32le(raw, pos) as i64; pos = pos + 4;
-                if rnlen < 0 || rnlen > MAX_NAME || pos + rnlen + 4 > raw.len {
+                if rnlen < 0 || rnlen > MAX_NAME || pos + rnlen + 86 > raw.len {
                     buffer::unpin_page(bp, f, false);
                     return cat, false;
                 }
                 var rl = empty_role();
                 rl.name_len = copy_name(rl.name[0..MAX_NAME], raw[pos..pos + rnlen]);
                 pos = pos + rnlen;
-                let plen = codec::get_u32le(raw, pos) as i64; pos = pos + 4;
-                if plen < 0 || plen > MAX_NAME || pos + plen + 2 > raw.len {
+                rl.iters = codec::get_u32le(raw, pos); pos = pos + 4;
+                if rl.iters < 4096 || rl.iters > 1000000 {
                     buffer::unpin_page(bp, f, false);
                     return cat, false;
                 }
-                rl.password_len = copy_name(rl.password[0..MAX_NAME], raw[pos..pos + plen]);
-                pos = pos + plen;
+                for b in 16 { rl.salt[b] = raw[pos + b]; } pos = pos + 16;
+                for b in 32 { rl.stored_key[b] = raw[pos + b]; } pos = pos + 32;
+                for b in 32 { rl.server_key[b] = raw[pos + b]; } pos = pos + 32;
                 let rflags = raw[pos]; pos = pos + 1;
                 rl.is_superuser = (rflags & 1) != 0;
                 rl.can_login = (rflags & 2) != 0;
+                rl.has_verifier = (rflags & 4) != 0;
                 rl.privs = raw[pos]; pos = pos + 1;
                 if cat.role_count < MAX_ROLES {
                     cat.roles[cat.role_count] = rl;

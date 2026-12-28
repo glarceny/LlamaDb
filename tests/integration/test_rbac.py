@@ -92,6 +92,27 @@ def main():
             assert qrole("analyst", "anpw", "INSERT INTO items VALUES (4, 'old');").returncode != 0
             assert qrole("analyst", "newpw", "INSERT INTO items VALUES (4, 'new');").returncode == 0
             ok("ALTER ROLE PASSWORD rotates SCRAM-SHA-256 credentials")
+
+            # Security audit regressions:
+            # 1) Empty password rejected
+            assert qa("CREATE ROLE emptypw WITH PASSWORD '';").returncode != 0
+            # 2) Unknown username rejected when RBAC roles exist (no superuser fallback!)
+            unk = qrole("attacker_unknown", "adminpw", "SELECT 1;")
+            assert unk.returncode != 0 and "does not exist" in unk.stderr, unk.stderr
+            # 3) Leading SQL comment cannot bypass RBAC check
+            bypass = qrole("analyst", "newpw", "-- comment\nDROP TABLE items;")
+            assert bypass.returncode != 0 and "permission denied" in bypass.stderr, bypass.stderr
+            # 4) Verify NO plaintext role passwords exist anywhere in the .ldb file (ROL2 SCRAM verifier)
+            with open(db, "rb") as f:
+                raw_db = f.read()
+            assert b"anpw" not in raw_db and b"newpw" not in raw_db and b"dpw" not in raw_db, "plaintext role password leaked on disk!"
+            assert b"ROL2" in raw_db
+            # 5) O_NOFOLLOW symlink guard: llamad refuses to open a symlinked .ldb
+            sym_db = os.path.join(td, "sym.ldb")
+            os.symlink(db, sym_db)
+            ps = subprocess.run([LLAMAD, sym_db, "5642"], env=env_srv, capture_output=True, text=True, timeout=5)
+            assert ps.returncode != 0, "expected symlinked .ldb to be refused"
+            ok("security audit: no plaintext passwords (ROL2), unknown user denied, comment bypass blocked, symlink refused")
         finally:
             p.terminate()
             p.wait(timeout=5)

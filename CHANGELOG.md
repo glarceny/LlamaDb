@@ -3,6 +3,14 @@
 All notable changes to **LlamaDB** are documented in this file.
 
 ## [Unreleased] (on top of v0.1.3.0)
+### Security
+- **SCRAM-SHA-256 verifier storage (`"ROL2"` catalog):** Replaced plaintext role passwords in `RoleDef` with RFC 5802/7677 salted verifiers (`salt[16]`, `stored_key[32]`, `server_key[32]`, `iters: 4096`) and added `handle_scram_sha256_verifier()` in `pgwire.goose` — zero plaintext role passwords stored on disk or in catalog memory.
+- **Unknown-username privilege escalation fix:** When RBAC roles exist, `handle_startup()` now rejects unknown usernames (`28000 role does not exist`) instead of falling back to bootstrap superuser.
+- **Empty role password rejected:** `CREATE ROLE` / `ALTER ROLE` now reject empty passwords (`PASSWORD ''`).
+- **Symlink attack protection:** Added `O_NOFOLLOW | O_CLOEXEC` to `pal_file_open()` in `pal/io/pal_io.h`.
+- **RBAC comment-prefix hardening & uniform SCRAM backoff:** `check_role_allowed()` strips leading `--` comments and fails closed on empty/unknown leading tokens; uniform `250 ms` backoff applied on all SCRAM verifier failure paths.
+- Expanded `tests/integration/test_rbac.py` to verify zero plaintext passwords on disk, unknown user rejection, empty password rejection, comment bypass blocking, and symlink refusal.
+
 ### Fixed
 - **Crash-recovery TxID monotonicity & uncommitted dirty-page scrub:**
   - `wal::open()` now tracks `max_tx_id` and records up to 64 crashed uncommitted `tx_id`s (`REC_BEGIN` without `REC_COMMIT`/`REC_ABORT`).

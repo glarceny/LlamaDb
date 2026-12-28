@@ -4,9 +4,9 @@ LlamaDB (`v0.1.3.0`) is an **early-stage / experimental** relational database en
 
 ## Implemented Security Controls
 - **Transport Encryption:** Native OpenSSL **TLS 1.2/1.3** (`--ssl-cert <pem> --ssl-key <pem>`), minimum TLS 1.2 enforced, `SIGPIPE`-safe abrupt disconnect handling, tested against `/usr/bin/psql sslmode=require` (`TLSv1.3`, `TLS_AES_256_GCM_SHA384`).
-- **Authentication:** **`SCRAM-SHA-256` (SASL, RFC 5802/7677)** mutual authentication using PBKDF2-HMAC-SHA-256 (4096 iterations), OS CSPRNG (`getentropy`) salt & server nonce, RFC 5802 GS2 header validation (`n,,`/`y,,`), constant-time digest verification, `LLAMADB_PASSWORD` env var (avoiding `--password` exposure in `ps aux`), and **250 ms brute-force backoff** on failed logins.
-- **Fail-Closed Network Defaults:** `llamad` refuses `--bind-all` (`0.0.0.0`) without `LLAMADB_PASSWORD` unless `--insecure-trust` is explicitly passed. Default bind is `127.0.0.1` or owner-only Unix domain socket.
-- **File & Socket Permissions:** `.ldb`, `.wal`, and `--unix` socket files are created **owner-only (`0600`)** with atomic `umask(0177)` around socket `bind()`.
+- **Authentication:** **`SCRAM-SHA-256` (SASL, RFC 5802/7677)** mutual authentication using PBKDF2-HMAC-SHA-256 (4096 iterations), OS CSPRNG (`getentropy`) salt & server nonce, RFC 5802 GS2 header validation (`n,,`/`y,,`), constant-time digest verification, `LLAMADB_PASSWORD` env var (avoiding `--password` exposure in `ps aux`), **stored SCRAM-SHA-256 verifiers (`salt`, `StoredKey`, `ServerKey` in `"ROL2"` — zero plaintext role passwords at rest)**, and uniform **250 ms brute-force backoff** on failed logins.
+- **Fail-Closed Network Defaults:** `llamad` refuses `--bind-all` (`0.0.0.0`) without `LLAMADB_PASSWORD` unless `--insecure-trust` is explicitly passed. Unknown usernames are rejected (`28000`) whenever RBAC roles are configured. Default bind is `127.0.0.1` or owner-only Unix domain socket.
+- **File & Socket Permissions:** `.ldb`, `.wal`, and `--unix` socket files are created **owner-only (`0600`)** with **`O_NOFOLLOW | O_CLOEXEC`** (symlink attack guard) and atomic `umask(0177)` around socket `bind()`.
 - **Protocol & Memory Bounds Hardening:**
   - `SO_RCVTIMEO` (5s) slowloris / partial-frame DoS guard.
   - Per-connection CSPRNG `BackendKeyData` cancel secret.
@@ -22,10 +22,9 @@ LlamaDB (`v0.1.3.0`) is an **early-stage / experimental** relational database en
 - **Data Integrity:** Mandatory Castagnoli **CRC32C** checksums on every 8 KB page (sealed on flush, verified on disk read) and every WAL record.
 
 ## Known Security Limitations
-- Role passwords stored in the `0600` owner-only catalog (`"ROL1"`) are not yet stored as salted SCRAM verifiers (`StoredKey`/`ServerKey`).
 - RBAC privileges are global across tables (no per-table ACL or Row-Level Security yet).
 - No certificate-based client mTLS enforcement yet.
-- No automated security audit or fuzzing campaign completed yet.
+- No automated external security audit or continuous fuzzing campaign completed yet.
 - No full ARIES redo/undo replay for mid-transaction crashes.
 
 ## Hardening Checklist for Operators

@@ -400,6 +400,127 @@ fn handle_scram_sha256(cfd: i32, expected_password: const u8[:]) -> bool {
     return send_auth_sasl_final(cfd, server_final[0..server_final.len]);
 }
 
+// Authenticates a client against a stored SCRAM-SHA-256 verifier (zero plaintext password).
+fn handle_scram_sha256_verifier(cfd: i32, salt_raw: const u8[:], iters: i32, stored_key: const u8[:], server_key: const u8[:]) -> bool {
+    if !send_auth_sasl_init(cfd) { return false; }
+
+    var ph1: u8[5] = [0; 5];
+    if pal_net::tcp_read_exact(cfd, ph1[0..5]) != 5 || ph1[0] != 'p' { return false; }
+    let l1 = codec::get_u32be(ph1[0..5], 1) as i64 - 4;
+    if l1 < 18 || l1 > 4096 { return false; }
+    var b1: u8[>..] = [];
+    for _ in l1 { b1.push(0); }
+    if pal_net::tcp_read_exact(cfd, b1[0..l1]) != l1 { return false; }
+
+    let mech_end = find_cstr_end(b1, 0);
+    if !catalog::str_eq(b1[0..mech_end], "SCRAM-SHA-256") {
+        pal_net::sleep_ms(250);
+        send_error(cfd, "28000", "unsupported SASL mechanism");
+        return false;
+    }
+    let pos_len = mech_end + 1;
+    if pos_len + 4 > l1 { return false; }
+    let cf_len = codec::get_u32be(b1, pos_len) as! i32;
+    let cf_start = pos_len + 4;
+    if cf_len <= 0 || cf_start + cf_len > l1 { return false; }
+    let client_first = b1[cf_start..cf_start + cf_len];
+    if client_first.len < 5 || !((client_first[0] == 'n' || client_first[0] == 'y') && client_first[1] == ',' && client_first[2] == ',') {
+        pal_net::sleep_ms(250);
+        send_error(cfd, "28P01", "unsupported SCRAM GS2 header");
+        return false;
+    }
+    let client_first_bare = client_first[3..client_first.len];
+    let cnonce, cnok = scram_get_attr(client_first_bare, 'r');
+    if !cnok || cnonce.len == 0 { return false; }
+
+    var sn_raw: u8[18] = [0; 18];
+    if pal_net::random_bytes(sn_raw[0..18]) != 18 { return false; }
+    var salt_b64: u8[24] = [0; 24];
+    var sn_b64: u8[24] = [0; 24];
+    let salt_b64_len = pal_crypto::base64_encode(salt_raw[0..16], salt_b64[0..24]);
+    let sn_b64_len = pal_crypto::base64_encode(sn_raw[0..18], sn_b64[0..24]);
+    if salt_b64_len <= 0 || sn_b64_len <= 0 { return false; }
+
+    var combined_nonce: u8[>..] = [];
+    for i in cnonce.len { combined_nonce.push(cnonce[i]); }
+    for i in sn_b64_len { combined_nonce.push(sn_b64[i]); }
+
+    var server_first: u8[>..] = [];
+    server_first.append("r=");
+    for i in combined_nonce.len { server_first.push(combined_nonce[i]); }
+    server_first.append(",s=");
+    for i in salt_b64_len { server_first.push(salt_b64[i]); }
+    format(server_first, ",i=", iters);
+    if !send_auth_sasl_continue(cfd, server_first[0..server_first.len]) { return false; }
+
+    var ph2: u8[5] = [0; 5];
+    if pal_net::tcp_read_exact(cfd, ph2[0..5]) != 5 || ph2[0] != 'p' { return false; }
+    let l2 = codec::get_u32be(ph2[0..5], 1) as i64 - 4;
+    if l2 <= 0 || l2 > 4096 { return false; }
+    var cf2: u8[>..] = [];
+    for _ in l2 { cf2.push(0); }
+    if pal_net::tcp_read_exact(cfd, cf2[0..l2]) != l2 { return false; }
+
+    let r_got, rok = scram_get_attr(cf2[0..l2], 'r');
+    if !rok || !const_time_eq(r_got[0..r_got.len], combined_nonce[0..combined_nonce.len]) {
+        pal_net::sleep_ms(250);
+        send_error(cfd, "28P01", "SCRAM nonce mismatch");
+        return false;
+    }
+    var p_pos: i64 = -1;
+    var idx: i64 = 0;
+    while idx + 2 < l2 {
+        if cf2[idx] == ',' && cf2[idx + 1] == 'p' && cf2[idx + 2] == '=' {
+            p_pos = idx;
+            break;
+        }
+        idx = idx + 1;
+    }
+    if p_pos < 0 { return false; }
+    let client_final_wo_proof = cf2[0..p_pos];
+    let proof_b64 = cf2[p_pos + 3..l2];
+    if proof_b64.len != 44 {
+        pal_net::sleep_ms(250);
+        send_error(cfd, "28P01", "invalid SCRAM proof length");
+        return false;
+    }
+    var client_proof: u8[32] = [0; 32];
+    if pal_crypto::base64_decode(proof_b64, client_proof[0..32]) != 32 {
+        pal_net::sleep_ms(250);
+        send_error(cfd, "28P01", "invalid SCRAM proof encoding");
+        return false;
+    }
+
+    var auth_msg: u8[>..] = [];
+    for i in client_first_bare.len { auth_msg.push(client_first_bare[i]); }
+    auth_msg.push(',');
+    for i in server_first.len { auth_msg.push(server_first[i]); }
+    auth_msg.push(',');
+    for i in client_final_wo_proof.len { auth_msg.push(client_final_wo_proof[i]); }
+
+    var client_sig: u8[32] = [0; 32];
+    var recovered_key: u8[32] = [0; 32];
+    var recovered_stored: u8[32] = [0; 32];
+    var server_sig: u8[32] = [0; 32];
+
+    pal_crypto::hmac_sha256(stored_key[0..32], auth_msg[0..auth_msg.len], client_sig[0..32]);
+    for i in 32 { recovered_key[i] = client_proof[i] ^ client_sig[i]; }
+    pal_crypto::sha256(recovered_key[0..32], recovered_stored[0..32]);
+
+    if !const_time_eq(recovered_stored[0..32], stored_key[0..32]) {
+        pal_net::sleep_ms(250);
+        send_error(cfd, "28P01", "password authentication failed");
+        return false;
+    }
+    pal_crypto::hmac_sha256(server_key[0..32], auth_msg[0..auth_msg.len], server_sig[0..32]);
+    var sig_b64: u8[44] = [0; 44];
+    let sig_len = pal_crypto::base64_encode(server_sig[0..32], sig_b64[0..44]);
+    var server_final: u8[>..] = [];
+    server_final.append("v=");
+    for i in sig_len { server_final.push(sig_b64[i]); }
+    return send_auth_sasl_final(cfd, server_final[0..server_final.len]);
+}
+
 // Performs PostgreSQL v3 startup handshake (SSLRequest, SCRAM-SHA-256 auth w/ RBAC role lookup).
 fn handle_startup(
     db: sql_exec::Database&,
@@ -442,17 +563,29 @@ fn handle_startup(
         if ridx >= 0 {
             let rl = db.cat.roles[ridx];
             if !rl.can_login {
+                pal_net::sleep_ms(250);
                 send_error(cfd, "28000", "role is not permitted to log in");
                 return false;
             }
-            if rl.password_len > 0 {
-                if !handle_scram_sha256(cfd, rl.password[0..rl.password_len]) { return false; }
+            if rl.has_verifier {
+                if !handle_scram_sha256_verifier(cfd, rl.salt[0..16], rl.iters as i32, rl.stored_key[0..32], rl.server_key[0..32]) {
+                    return false;
+                }
             } else if expected_password.len > 0 {
                 if !handle_scram_sha256(cfd, expected_password) { return false; }
             }
             out_role_len = catalog::copy_name(out_role[0..64], rl.name[0..rl.name_len]);
             out_is_super = rl.is_superuser;
         } else {
+            // When RBAC roles exist, reject unknown usernames instead of granting superuser.
+            let is_bootstrap = uname.len == 0
+                || catalog::str_eq_ci(uname[0..uname.len], "llamadb")
+                || catalog::str_eq_ci(uname[0..uname.len], "postgres");
+            if db.cat.role_count > 0 && !is_bootstrap {
+                pal_net::sleep_ms(250);
+                send_error(cfd, "28000", "role does not exist");
+                return false;
+            }
             if expected_password.len > 0 {
                 if !handle_scram_sha256(cfd, expected_password) { return false; }
             }
@@ -650,11 +783,20 @@ fn check_role_allowed(db: sql_exec::Database&, cs: const ClientState&, q: const 
     if ridx < 0 { return false; }
     if db.cat.roles[ridx].is_superuser { return true; }
     let privs = db.cat.roles[ridx].privs;
+    // Skip leading whitespace AND `-- ...` line comments before extracting command keyword.
     var lo: i64 = 0;
-    while lo < q.len && (q[lo] == ' ' || q[lo] == '\t' || q[lo] == '\n' || q[lo] == '\r') { lo = lo + 1; }
+    while lo < q.len {
+        while lo < q.len && (q[lo] == ' ' || q[lo] == '\t' || q[lo] == '\n' || q[lo] == '\r') { lo = lo + 1; }
+        if lo + 1 < q.len && q[lo] == '-' && q[lo + 1] == '-' {
+            lo = lo + 2;
+            while lo < q.len && q[lo] != '\n' { lo = lo + 1; }
+            continue;
+        }
+        break;
+    }
     var hi = lo;
     while hi < q.len && ((q[hi] >= 'a' && q[hi] <= 'z') || (q[hi] >= 'A' && q[hi] <= 'Z')) { hi = hi + 1; }
-    if hi <= lo { return true; }
+    if hi <= lo { return false; }
     let kw = q[lo..hi];
     // Session / TX control commands are always allowed.
     if catalog::str_eq_ci(kw, "BEGIN") || catalog::str_eq_ci(kw, "COMMIT") || catalog::str_eq_ci(kw, "ROLLBACK") ||

@@ -7,3 +7,4 @@ extern fn pbkdf2_sha256(pass: const u8[:], salt: const u8[:], iterations: i32, o
 extern fn base64_encode(src: const u8[:], out: u8[:]) -> i32 = "pal_base64_encode";
 extern fn base64_decode(src: const u8[:], out: u8[:]) -> i32 = "pal_base64_decode";
 extern fn uuidv7(out: u8[:]) -> i32 = "pal_uuidv7";
+extern fn random_bytes(out: u8[:]) -> i32 = "pal_crypto_random_bytes";

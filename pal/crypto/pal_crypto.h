@@ -215,4 +215,16 @@ static int32_t pal_uuidv7(sl_u8 out) {
     return 36;
 }
 
+static int32_t pal_crypto_random_bytes(sl_u8 out) {
+    if (out.len <= 0) return -1;
+    int64_t done = 0;
+    while (done < out.len) {
+        size_t chunk = (size_t)(out.len - done);
+        if (chunk > 256) chunk = 256;
+        if (getentropy(out.data + done, chunk) != 0) return -1;
+        done += (int64_t)chunk;
+    }
+    return (int32_t)done;
+}
+
 #endif /* LLAMADB_PAL_CRYPTO_H */
