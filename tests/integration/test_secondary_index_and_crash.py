@@ -101,12 +101,22 @@ def main():
             assert q2("SELECT id FROM accounts WHERE email = 'sari@example.com';").stdout.strip() == ""
             assert q2("VACUUM accounts;").returncode == 0
             assert q2("SELECT id FROM accounts WHERE email = 'sari.new@example.com';").stdout.strip() == "2"
-            assert q2("DROP INDEX idx_email;").returncode == 0
-            # Non-unique secondary index must still return ALL matching rows
+            # Multi-index per table: add non-unique dept + UNIQUE INT code simultaneously!
             assert q2("CREATE INDEX idx_dept ON accounts (dept);").returncode == 0
+            assert q2("CREATE UNIQUE INDEX idx_acct_id_alias ON accounts (id);").returncode == 0
+            idx_m = q2("SHOW INDEXES;").stdout
+            assert "idx_email" in idx_m and "idx_dept" in idx_m and "idx_acct_id_alias" in idx_m, idx_m
             eng_rows = [l for l in q2("SELECT id FROM accounts WHERE dept = 'eng';").stdout.strip().splitlines() if l]
             assert len(eng_rows) == 2, eng_rows
-            ok("TEXT UNIQUE secondary index (FNV-1a + exact check) + non-unique multi-row lookup")
+            assert q2("VACUUM accounts;").returncode == 0
+            assert q2("SELECT id FROM accounts WHERE email = 'sari.new@example.com';").stdout.strip() == "2"
+            # Drop middle index and confirm remaining indexes still work
+            assert q2("DROP INDEX idx_dept;").returncode == 0
+            idx_after = q2("SHOW INDEXES;").stdout
+            assert "idx_dept" not in idx_after and "idx_email" in idx_after and "idx_acct_id_alias" in idx_after, idx_after
+            assert q2("DROP INDEX idx_email;").returncode == 0
+            assert q2("DROP INDEX idx_acct_id_alias;").returncode == 0
+            ok("TEXT UNIQUE + multi-index per table (SEC2) + VACUUM rebuild + partial DROP INDEX")
         finally:
             p2.terminate()
             p2.wait(timeout=5)

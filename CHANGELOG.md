@@ -4,6 +4,10 @@ All notable changes to **LlamaDB** are documented in this file.
 
 ## [Unreleased] (on top of v0.1.2.0)
 ### Added
+- **Multi-index per table (up to 4 persistent secondary 300-way B+Tree indexes per table, `"SEC2"` catalog):**
+  - Upgraded `TableDef` to `sec_idxs: SecondaryIndexDef[4]` with backward-compatible `"SEC2"` (`0x32434553`) serialization while keeping full read compatibility with `"SEC1"` DB files.
+  - All secondary indexes on a table are automatically maintained across `INSERT` (including multi-row fast path), `UPDATE`, `VACUUM` rebuild, `TRUNCATE` reset, `SHOW INDEXES`, and compacted in place on `DROP INDEX`.
+  - Refactored executor secondary-index logic into shared helpers (`find_unique_sec_idx`, `sec_check_unique`, `sec_insert_all`).
 - **Persistent `FOREIGN KEY` constraints (`REFERENCES parent(col) [ON DELETE RESTRICT | CASCADE | NO ACTION]` & table-level `FOREIGN KEY (col) REFERENCES ...`):**
   - Backward-compatible `"FK01"` catalog serialization (`catalog.goose`) with active-table index remapping across dropped tables (up to 4 FKs per table).
   - Full DDL validation (parent table/column existence, matching type, `PRIMARY KEY`/`UNIQUE` requirement).
