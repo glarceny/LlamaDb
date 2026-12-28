@@ -110,10 +110,12 @@ fn tokenize(input: const u8[:]) -> Token[>..], bool {
             while i < n {
                 if input[i] == '\'' {
                     if i + 1 < n && input[i + 1] == '\'' {
-                        if t.text_len < MAX_TOK_TEXT {
-                            t.text[t.text_len] = '\'';
-                            t.text_len = t.text_len + 1;
+                        if t.text_len >= MAX_TOK_TEXT {
+                            toks.push(make_tok(TOK_ERROR, "string literal exceeds 256 byte limit", 0));
+                            return toks, false;
                         }
+                        t.text[t.text_len] = '\'';
+                        t.text_len = t.text_len + 1;
                         i = i + 2;
                     } else {
                         i = i + 1;
@@ -121,10 +123,12 @@ fn tokenize(input: const u8[:]) -> Token[>..], bool {
                         break;
                     }
                 } else {
-                    if t.text_len < MAX_TOK_TEXT {
-                        t.text[t.text_len] = input[i];
-                        t.text_len = t.text_len + 1;
+                    if t.text_len >= MAX_TOK_TEXT {
+                        toks.push(make_tok(TOK_ERROR, "string literal exceeds 256 byte limit", 0));
+                        return toks, false;
                     }
+                    t.text[t.text_len] = input[i];
+                    t.text_len = t.text_len + 1;
                     i = i + 1;
                 }
             }

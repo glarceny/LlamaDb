@@ -193,12 +193,23 @@ fn load(bp: buffer::BufferPool&, dm: disk::DiskManager&) -> Catalog, bool {
     }
     var pos: i64 = 0;
     let tcount = codec::get_u32le(raw, pos) as i64;
+    if tcount < 0 || tcount > MAX_TABLES {
+        buffer::unpin_page(bp, f, false);
+        return cat, false;
+    }
     pos = pos + 4;
     for _ in tcount {
-        if pos + 4 > raw.len || cat.table_count >= MAX_TABLES { break; }
+        if pos + 4 > raw.len || cat.table_count >= MAX_TABLES {
+            buffer::unpin_page(bp, f, false);
+            return cat, false;
+        }
         let ti = cat.table_count;
         let nlen = codec::get_u32le(raw, pos) as i64;
         pos = pos + 4;
+        if nlen < 0 || nlen > MAX_NAME || pos + nlen + 36 > raw.len {
+            buffer::unpin_page(bp, f, false);
+            return cat, false;
+        }
         var tbl = empty_table();
         tbl.name_len = copy_name(tbl.name[0..MAX_NAME], raw[pos..pos + nlen]);
         pos = pos + nlen;
@@ -207,14 +218,24 @@ fn load(bp: buffer::BufferPool&, dm: disk::DiskManager&) -> Catalog, bool {
         tbl.index_root_page = codec::get_u64le(raw, pos); pos = pos + 8;
         tbl.next_row_id = codec::get_u64le(raw, pos) as! i64; pos = pos + 8;
         let ccount = codec::get_u32le(raw, pos) as i64; pos = pos + 4;
+        if ccount < 0 || ccount > MAX_COLS {
+            buffer::unpin_page(bp, f, false);
+            return cat, false;
+        }
         for c in ccount {
-            let clen = codec::get_u32le(raw, pos) as i64; pos = pos + 4;
-            if c < MAX_COLS {
-                tbl.columns[c].name_len = copy_name(tbl.columns[c].name[0..MAX_NAME], raw[pos..pos + clen]);
-                tbl.columns[c].col_type = raw[pos + clen];
-                tbl.columns[c].flags = raw[pos + clen + 1];
-                tbl.col_count = c + 1;
+            if pos + 4 > raw.len {
+                buffer::unpin_page(bp, f, false);
+                return cat, false;
             }
+            let clen = codec::get_u32le(raw, pos) as i64; pos = pos + 4;
+            if clen < 0 || clen > MAX_NAME || pos + clen + 2 > raw.len {
+                buffer::unpin_page(bp, f, false);
+                return cat, false;
+            }
+            tbl.columns[c].name_len = copy_name(tbl.columns[c].name[0..MAX_NAME], raw[pos..pos + clen]);
+            tbl.columns[c].col_type = raw[pos + clen];
+            tbl.columns[c].flags = raw[pos + clen + 1];
+            tbl.col_count = c + 1;
             pos = pos + clen + 2;
         }
         cat.tables[ti] = tbl;

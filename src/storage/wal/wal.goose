@@ -15,6 +15,7 @@ namespace wal;
 let HEADER_SIZE: i64 = 32;
 let TRAILER_SIZE: i64 = 4;
 let WAL_BUF_CAP: i64 = 16384; // 16 KB flat write buffer for batched group writes
+let MAX_WAL_PAYLOAD: i64 = 16777216; // 16 MB hard cap to guard against corrupt/crafted WAL OOM
 
 let REC_BEGIN: u8 = 1;
 let REC_INSERT: u8 = 2;
@@ -71,8 +72,9 @@ fn open(path: const u8[:]) -> WalManager, bool {
             let rec_tx = codec::get_u64le(hdr[0..HEADER_SIZE], 16);
             let rec_type = hdr[24];
             let plen = codec::get_u32le(hdr[0..HEADER_SIZE], 28) as i64;
+            if plen < 0 || plen > MAX_WAL_PAYLOAD { break; }
             let rec_end = pos + HEADER_SIZE + plen + TRAILER_SIZE;
-            if plen < 0 || rec_end > sz { break; }
+            if rec_end < pos || rec_end > sz { break; }
             var rec_buf: u8[>..] = [];
             for i in HEADER_SIZE { rec_buf.push(hdr[i]); }
             if plen > 0 {
