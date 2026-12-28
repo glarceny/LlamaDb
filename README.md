@@ -82,8 +82,10 @@ docs/           Architecture & PostgreSQL 17/18 comparison
 ```
 
 ## Documentation & License
+- Product Vision: [docs/VISION.md](docs/VISION.md)
 - Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - PostgreSQL 17/18 Comparison: [docs/POSTGRESQL_COMPARISON.md](docs/POSTGRESQL_COMPARISON.md)
+- Benchmarks: `python3 bench/bench_llamadb.py`
 - Changelog: [CHANGELOG.md](CHANGELOG.md)
 - Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)
 - License: [Apache-2.0](LICENSE)
