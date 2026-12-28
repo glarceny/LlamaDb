@@ -698,7 +698,7 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         for i in db.cat.table_count {
             if !db.cat.tables[i].dropped { active_tables = active_tables + 1; }
         }
-        push_stat_row(res, 1, "version", "0.1.0.0");
+        push_stat_row(res, 1, "version", "0.1.1.0");
         push_stat_int(res, 2, "page_size", page::PAGE_SIZE);
         push_stat_int(res, 3, "buffer_frames", buffer::MAX_FRAMES);
         push_stat_int(res, 4, "next_page_id", db.dm.next_page_id as! i64);
@@ -844,7 +844,7 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             res.col_types[0] = catalog::COL_TEXT;
             var v = sql_ast::empty_value();
             v.kind = sql_ast::VAL_TEXT;
-            v.text_len = catalog::copy_name(v.text[0..sql_ast::MAX_TEXT], "LlamaDB 0.1.0.0 (Goose systems engine, PG wire v3)");
+            v.text_len = catalog::copy_name(v.text[0..sql_ast::MAX_TEXT], "LlamaDB 0.1.1.0 (Goose systems engine, PG wire v3)");
             r.values[0] = v;
         } else if st.expr_is_uuidv7 {
             res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "uuidv7");
