@@ -2,7 +2,16 @@
 
 Open-source, modern relational database management system (RDBMS) built from scratch using **Goose** ([`aardappel/goose`](https://github.com/aardappel/goose)).
 
-> Status: **Architecture & Brainstorming Phase** — belum ada kode implementasi.
+> Status: **M0 & M1 Complete** — Goose toolchain verified, `pal/io` C FFI, CRC32C, 8 KB Slotted Page, Disk Manager, and Clock Buffer Pool passing 19/19 tests.
+
+## Quick Start
+```bash
+# Typecheck all modules
+make check
+
+# Compile (Goose -> C -> native binary) and run storage engine tests
+make test
+```
 
 ## Visi Singkat
 - **Flat, predictable memory model:** Memanfaatkan kekuatan Goose (tanpa GC, tanpa heap allocator tradisional, struktur data *flat/inline*) agar *latency* stabil dan *cache-friendly*.
