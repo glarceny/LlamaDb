@@ -734,9 +734,37 @@ fn parse_update(p: Parser&, toks: const sql_lexer::Token[:]) -> sql_ast::Stateme
         }
         advance(p, toks);
 
-        let v, ok = parse_value(p, toks);
-        if !ok { return st, false; }
-        sa.val = v;
+        // Support arithmetic expression: SET col = <col2> (+|-|*|/) <number>
+        let rhs_t = cur(p, toks);
+        if rhs_t.kind == sql_lexer::TOK_IDENT &&
+           !catalog::str_eq_ci(rhs_t.text[0..rhs_t.text_len], "TRUE") &&
+           !catalog::str_eq_ci(rhs_t.text[0..rhs_t.text_len], "FALSE") &&
+           !catalog::str_eq_ci(rhs_t.text[0..rhs_t.text_len], "NULL") &&
+           !catalog::str_eq_ci(rhs_t.text[0..rhs_t.text_len], "UUIDV7") {
+            sa.arith_col_len = catalog::copy_name(sa.arith_col[0..64], rhs_t.text[0..rhs_t.text_len]);
+            advance(p, toks);
+            let op_t = cur(p, toks);
+            if op_t.kind == sql_lexer::TOK_PLUS { sa.arith_op = sql_ast::ARITH_ADD; }
+            else if op_t.kind == sql_lexer::TOK_MINUS { sa.arith_op = sql_ast::ARITH_SUB; }
+            else if op_t.kind == sql_lexer::TOK_STAR { sa.arith_op = sql_ast::ARITH_MUL; }
+            else if op_t.kind == sql_lexer::TOK_SLASH { sa.arith_op = sql_ast::ARITH_DIV; }
+            else {
+                fail(p, "expected arithmetic operator (+, -, *, /) in SET expression");
+                return st, false;
+            }
+            advance(p, toks);
+            let rv, rok = parse_value(p, toks);
+            if !rok { return st, false; }
+            if rv.kind != sql_ast::VAL_INT && rv.kind != sql_ast::VAL_FLOAT {
+                fail(p, "expected numeric operand in SET arithmetic expression");
+                return st, false;
+            }
+            sa.val = rv;
+        } else {
+            let v, ok = parse_value(p, toks);
+            if !ok { return st, false; }
+            sa.val = v;
+        }
         st.set_assigns[st.set_count] = sa;
         st.set_count = st.set_count + 1;
         if cur(p, toks).kind == sql_lexer::TOK_COMMA { advance(p, toks); }

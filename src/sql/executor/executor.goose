@@ -1888,20 +1888,37 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         var sch = build_single_schema(db.cat.tables[ti]);
         var set_idxs: i64[16] = [0; 16];
         var set_vals: sql_ast::Value[16] = [sql_ast::null_value(); 16];
+        var set_arith_ops: u8[16] = [0; 16];
+        var set_arith_cols: i64[16] = [-1; 16];
         for s in st.set_count {
             let si = catalog::find_column(db.cat.tables[ti], st.set_assigns[s].col_name[0..st.set_assigns[s].col_len]);
             if si < 0 { return err_msg("unknown column in SET clause"); }
             var sv = st.set_assigns[s].val;
             let ct = db.cat.tables[ti].columns[si].col_type;
-            if ct == catalog::COL_FLOAT && sv.kind == sql_ast::VAL_INT {
-                sv = sql_ast::float_value(sv.int_val);
-            }
-            let tmatch = (ct == catalog::COL_INT && sv.kind == sql_ast::VAL_INT)
-                || (ct == catalog::COL_TEXT && sv.kind == sql_ast::VAL_TEXT)
-                || (ct == catalog::COL_BOOL && sv.kind == sql_ast::VAL_BOOL)
-                || (ct == catalog::COL_FLOAT && sv.kind == sql_ast::VAL_FLOAT);
-            if sv.kind != sql_ast::VAL_NULL && !tmatch {
-                return err_msg("type mismatch in SET clause");
+            let aop = st.set_assigns[s].arith_op;
+            if aop != sql_ast::ARITH_NONE {
+                if ct != catalog::COL_INT && ct != catalog::COL_FLOAT {
+                    return err_msg("arithmetic SET requires INT or FLOAT target column");
+                }
+                let aci = catalog::find_column(db.cat.tables[ti], st.set_assigns[s].arith_col[0..st.set_assigns[s].arith_col_len]);
+                if aci < 0 { return err_msg("unknown source column in SET expression"); }
+                let act = db.cat.tables[ti].columns[aci].col_type;
+                if act != catalog::COL_INT && act != catalog::COL_FLOAT {
+                    return err_msg("arithmetic SET requires INT or FLOAT source column");
+                }
+                set_arith_ops[s] = aop;
+                set_arith_cols[s] = aci;
+            } else {
+                if ct == catalog::COL_FLOAT && sv.kind == sql_ast::VAL_INT {
+                    sv = sql_ast::float_value(sv.int_val);
+                }
+                let tmatch = (ct == catalog::COL_INT && sv.kind == sql_ast::VAL_INT)
+                    || (ct == catalog::COL_TEXT && sv.kind == sql_ast::VAL_TEXT)
+                    || (ct == catalog::COL_BOOL && sv.kind == sql_ast::VAL_BOOL)
+                    || (ct == catalog::COL_FLOAT && sv.kind == sql_ast::VAL_FLOAT);
+                if sv.kind != sql_ast::VAL_NULL && !tmatch {
+                    return err_msg("type mismatch in SET clause");
+                }
             }
             set_idxs[s] = si;
             set_vals[s] = sv;
@@ -1940,7 +1957,48 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             if matched {
                 let old_row = new_row;
                 for s in st.set_count {
-                    new_row.values[set_idxs[s]] = set_vals[s];
+                    let dst_c = set_idxs[s];
+                    let aop = set_arith_ops[s];
+                    if aop == sql_ast::ARITH_NONE {
+                        new_row.values[dst_c] = set_vals[s];
+                    } else {
+                        let lhs = old_row.values[set_arith_cols[s]];
+                        if lhs.kind == sql_ast::VAL_NULL {
+                            new_row.values[dst_c] = sql_ast::null_value();
+                        } else {
+                            let rhs = set_vals[s];
+                            let dst_t = db.cat.tables[ti].columns[dst_c].col_type;
+                            if dst_t == catalog::COL_FLOAT || lhs.kind == sql_ast::VAL_FLOAT || rhs.kind == sql_ast::VAL_FLOAT {
+                                let lf: f64 = if lhs.kind == sql_ast::VAL_FLOAT { lhs.float_val } else { lhs.int_val };
+                                let rf: f64 = if rhs.kind == sql_ast::VAL_FLOAT { rhs.float_val } else { rhs.int_val };
+                                if aop == sql_ast::ARITH_DIV && rf == 0.0 {
+                                    return err_msg("division by zero");
+                                }
+                                var out_f: f64 = lf;
+                                if aop == sql_ast::ARITH_ADD { out_f = lf + rf; }
+                                else if aop == sql_ast::ARITH_SUB { out_f = lf - rf; }
+                                else if aop == sql_ast::ARITH_MUL { out_f = lf * rf; }
+                                else if aop == sql_ast::ARITH_DIV { out_f = lf / rf; }
+                                new_row.values[dst_c] = if dst_t == catalog::COL_FLOAT {
+                                    sql_ast::float_value(out_f)
+                                } else {
+                                    sql_ast::int_value(out_f as i64)
+                                };
+                            } else {
+                                let li = lhs.int_val;
+                                let ri = rhs.int_val;
+                                if aop == sql_ast::ARITH_DIV && ri == 0 {
+                                    return err_msg("division by zero");
+                                }
+                                var out_i: i64 = li;
+                                if aop == sql_ast::ARITH_ADD { out_i = li + ri; }
+                                else if aop == sql_ast::ARITH_SUB { out_i = li - ri; }
+                                else if aop == sql_ast::ARITH_MUL { out_i = li * ri; }
+                                else if aop == sql_ast::ARITH_DIV { out_i = li / ri; }
+                                new_row.values[dst_c] = sql_ast::int_value(out_i);
+                            }
+                        }
+                    }
                 }
                 let cerr, cok = check_constraints(db, ti, new_row.values[0..new_row.val_count], keys[i]);
                 if !cok { return err_msg(cerr); }

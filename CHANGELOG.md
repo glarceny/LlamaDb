@@ -4,6 +4,9 @@ All notable changes to **LlamaDB** are documented in this file.
 
 ## [Unreleased] (on top of v0.1.2.0)
 ### Added
+- **Arithmetic expressions in `UPDATE SET` (`col = <col2> (+ | - | * | /) <number>`):**
+  - Added `TOK_PLUS`, `TOK_MINUS`, and `TOK_SLASH` tokens in `lexer.goose`, `ARITH_*` fields on `SetAssign` in `ast.goose`, and parser/evaluator support in `parser.goose` & `executor.goose`.
+  - Supports `INT64` and `FLOAT64` promotion, SQL-standard `NULL` propagation, and atomic `"division by zero"` rejection without partial writes.
 - **Multi-index per table (up to 4 persistent secondary 300-way B+Tree indexes per table, `"SEC2"` catalog):**
   - Upgraded `TableDef` to `sec_idxs: SecondaryIndexDef[4]` with backward-compatible `"SEC2"` (`0x32434553`) serialization while keeping full read compatibility with `"SEC1"` DB files.
   - All secondary indexes on a table are automatically maintained across `INSERT` (including multi-row fast path), `UPDATE`, `VACUUM` rebuild, `TRUNCATE` reset, `SHOW INDEXES`, and compacted in place on `DROP INDEX`.

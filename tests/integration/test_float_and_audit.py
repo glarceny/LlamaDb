@@ -45,6 +45,7 @@ def query_wire(s, sql):
     s.sendall(b"Q" + struct.pack(">I", 4 + len(p)) + p)
     oids = []
     rows = []
+    err = None
     while True:
         h = rx(s, 5)
         tag = chr(h[0])
@@ -71,8 +72,10 @@ def query_wire(s, sql):
                     pos += fl
             rows.append(row)
         elif tag == "E":
-            raise RuntimeError(body.decode("latin1"))
+            err = body.decode("latin1")
         elif tag == "Z":
+            if err is not None:
+                raise RuntimeError(err)
             return oids, rows
 
 
@@ -149,6 +152,31 @@ def main():
             oids, rows = query_wire(s, "SELECT amount FROM sales WHERE id = 5;")
             assert oids == [701] and abs(float(rows[0][0]) - (-12.5)) < 1e-6, rows
             ok("Extended Query Bind $1/$2 with negative FLOAT (-12.5)")
+
+            # Arithmetic UPDATE SET expressions (INT & FLOAT, div-by-zero, ROLLBACK)
+            query_wire(s, "CREATE TABLE counters (id INT PRIMARY KEY, hits INT, price FLOAT);")
+            query_wire(s, "INSERT INTO counters VALUES (1, 10, 20.0), (2, NULL, 5.0);")
+            query_wire(s, "UPDATE counters SET hits = hits + 5, price = price * 1.5 WHERE id = 1;")
+            _, rows = query_wire(s, "SELECT hits, price FROM counters WHERE id = 1;")
+            assert rows[0][0] == "15" and abs(float(rows[0][1]) - 30.0) < 1e-6, rows
+            query_wire(s, "UPDATE counters SET hits = hits - 3 WHERE id = 1;")
+            query_wire(s, "UPDATE counters SET hits = hits * 2 WHERE id = 1;")
+            query_wire(s, "UPDATE counters SET hits = hits / 4 WHERE id = 1;")
+            _, rows = query_wire(s, "SELECT hits FROM counters WHERE id = 1;")
+            assert rows[0][0] == "6", rows
+            # NULL propagates through arithmetic per SQL standard
+            query_wire(s, "UPDATE counters SET hits = hits + 10 WHERE id = 2;")
+            _, rows = query_wire(s, "SELECT hits FROM counters WHERE id = 2;")
+            assert rows[0][0] is None, rows
+            # Division by zero fails cleanly without mutating row
+            try:
+                query_wire(s, "UPDATE counters SET hits = hits / 0 WHERE id = 1;")
+                raise AssertionError("expected division by zero error")
+            except RuntimeError as e:
+                assert "division by zero" in str(e), str(e)
+            _, rows = query_wire(s, "SELECT hits FROM counters WHERE id = 1;")
+            assert rows[0][0] == "6", rows
+            ok("arithmetic UPDATE SET (+, -, *, /), FLOAT promotion, NULL propagation, div-by-zero")
             s.close()
         finally:
             proc.terminate()

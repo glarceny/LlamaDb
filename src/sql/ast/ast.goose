@@ -98,10 +98,19 @@ struct WhereClause {
     pred_count: i64,
 }
 
+let ARITH_NONE: u8 = 0;
+let ARITH_ADD: u8 = 1;
+let ARITH_SUB: u8 = 2;
+let ARITH_MUL: u8 = 3;
+let ARITH_DIV: u8 = 4;
+
 struct SetAssign {
     col_name: u8[64],
     col_len: i64,
     val: Value,
+    arith_op: u8,
+    arith_col: u8[64],
+    arith_col_len: i64,
 }
 
 struct ColSpec {
@@ -218,7 +227,14 @@ fn empty_pred() -> Predicate {
 }
 
 fn empty_set_assign() -> SetAssign {
-    return SetAssign { col_name: [0; 64], col_len: 0, val: empty_value() };
+    return SetAssign {
+        col_name: [0; 64],
+        col_len: 0,
+        val: empty_value(),
+        arith_op: ARITH_NONE,
+        arith_col: [0; 64],
+        arith_col_len: 0,
+    };
 }
 
 fn empty_col_spec() -> ColSpec {

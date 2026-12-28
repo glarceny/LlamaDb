@@ -19,6 +19,9 @@ let TOK_GTE: u8 = 14;
 let TOK_ERROR: u8 = 15;
 let TOK_DOT: u8 = 16;
 let TOK_FLOAT: u8 = 17;
+let TOK_PLUS: u8 = 18;
+let TOK_MINUS: u8 = 19;
+let TOK_SLASH: u8 = 20;
 
 let MAX_TOK_TEXT: i64 = 256;
 
@@ -75,6 +78,13 @@ fn tokenize(input: const u8[:]) -> Token[>..], bool {
         if c == ';' { toks.push(make_tok(TOK_SEMI, ";", 0)); i = i + 1; continue; }
         if c == '.' { toks.push(make_tok(TOK_DOT, ".", 0)); i = i + 1; continue; }
         if c == '*' { toks.push(make_tok(TOK_STAR, "*", 0)); i = i + 1; continue; }
+        if c == '+' { toks.push(make_tok(TOK_PLUS, "+", 0)); i = i + 1; continue; }
+        if c == '/' { toks.push(make_tok(TOK_SLASH, "/", 0)); i = i + 1; continue; }
+        if c == '-' && (i + 1 >= n || !is_digit(input[i + 1])) {
+            toks.push(make_tok(TOK_MINUS, "-", 0));
+            i = i + 1;
+            continue;
+        }
         if c == '=' { toks.push(make_tok(TOK_EQ, "=", 0)); i = i + 1; continue; }
         if c == '!' && i + 1 < n && input[i + 1] == '=' {
             toks.push(make_tok(TOK_NEQ, "!=", 0));
