@@ -47,30 +47,30 @@ fn test_btree_splits_and_restart() {
     root, cok = btree::create_tree(bp, dm);
     check(cok && root != 0, "btree create root page");
 
-    // Insert 200 keys out of order (triggers multiple leaf & internal splits!).
+    // Insert 400 keys out of order (MAX_KEYS=300 -> triggers leaf split + root promotion!).
     var all_ins = true;
-    for i in 200 {
-        let k = ((i * 37) % 200) + 1;
+    for i in 400 {
+        let k = ((i * 37) % 400) + 1;
         if !btree::insert(bp, dm, root, k, (100 + k) as u64, (k % 10) as u64) {
             all_ins = false;
         }
     }
-    check(all_ins, "btree insert 200 keys with multi-level splits");
+    check(all_ins, "btree insert 400 keys with leaf split and root promotion");
     buffer::flush_all(bp, dm);
     disk::close(dm);
 
-    // Reopen and verify all 200 keys + range scan [50..75].
+    // Reopen and verify all 400 keys + range scan [50..75].
     var dm2, ok2 = disk::open(path);
     check(ok2, "btree reopen db");
     var bp2 = buffer::create();
     var all_found = true;
-    for k in 1..201 {
+    for k in 1..401 {
         let rp, rs, found = btree::search(bp2, dm2, root, k);
         if !found || rp != (100 + k) as u64 || rs != (k % 10) as u64 {
             all_found = false;
         }
     }
-    check(all_found, "btree lookup all 200 keys after restart");
+    check(all_found, "btree lookup all 400 keys after restart");
 
     var _, _, miss = btree::search(bp2, dm2, root, 999);
     check(!miss, "btree missing key returns false");

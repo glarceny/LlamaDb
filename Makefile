@@ -12,7 +12,7 @@ else
   TLS_LIBS :=
 endif
 
-.PHONY: all check test test-storage test-v0010 test-advanced test-v2 test-v3 test-v4 test-pgwire build-cli build-server clean
+.PHONY: all check test test-storage test-v0010 test-advanced test-v2 test-v3 test-v4 test-pgwire test-security build-cli build-server clean
 
 all: build-cli build-server test
 
@@ -83,7 +83,10 @@ test-v4:
 test-pgwire: build-server
 	python3 tests/integration/test_pgwire.py
 
-test: test-storage test-v0010 test-advanced test-v2 test-v3 test-v4 test-pgwire
+test-security: build-server
+	python3 tests/integration/test_security_tls_mvcc.py
+
+test: test-storage test-v0010 test-advanced test-v2 test-v3 test-v4 test-pgwire test-security
 
 clean:
 	rm -rf $(BUILD_DIR)
