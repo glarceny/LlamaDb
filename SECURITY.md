@@ -22,7 +22,7 @@ LlamaDB (`v0.1.3.0`) is an **early-stage / experimental** relational database en
 - **Data Integrity:** Mandatory Castagnoli **CRC32C** checksums on every 8 KB page (sealed on flush, verified on disk read) and every WAL record.
 
 ## Known Security Limitations
-- RBAC privileges are global across tables (no per-table ACL or Row-Level Security yet).
+- No Row-Level Security (RLS) yet; per-table ACL does not cover JOIN target tables separately.
 - No certificate-based client mTLS enforcement yet.
 - No automated external security audit or continuous fuzzing campaign completed yet.
 - No full ARIES redo/undo replay for mid-transaction crashes.

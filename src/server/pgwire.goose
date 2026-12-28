@@ -782,12 +782,47 @@ fn empty_client() -> ClientState {
     };
 }
 
+fn is_ident_char(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+// Finds target table index for a DML statement (SELECT ... FROM t, INSERT INTO t, UPDATE t, DELETE FROM t).
+fn find_dml_target_table(db: sql_exec::Database&, q: const u8[:], kw: const u8[:], start: i64) -> i64 {
+    var pos = start;
+    if catalog::str_eq_ci(kw, "UPDATE") {
+        while pos < q.len && (q[pos] == ' ' || q[pos] == '\t' || q[pos] == '\n' || q[pos] == '\r') { pos = pos + 1; }
+        let t0 = pos;
+        while pos < q.len && is_ident_char(q[pos]) { pos = pos + 1; }
+        if pos > t0 { return catalog::find_table(db.cat, q[t0..pos]); }
+        return -1;
+    }
+    let after_kw = if catalog::str_eq_ci(kw, "INSERT") { "INTO" } else { "FROM" };
+    var in_q = false;
+    while pos < q.len {
+        if q[pos] == '\'' { in_q = !in_q; pos = pos + 1; continue; }
+        if !in_q && is_ident_char(q[pos]) {
+            let w0 = pos;
+            while pos < q.len && is_ident_char(q[pos]) { pos = pos + 1; }
+            if catalog::str_eq_ci(q[w0..pos], after_kw) {
+                while pos < q.len && (q[pos] == ' ' || q[pos] == '\t' || q[pos] == '\n' || q[pos] == '\r') { pos = pos + 1; }
+                let t0 = pos;
+                while pos < q.len && is_ident_char(q[pos]) { pos = pos + 1; }
+                if pos > t0 { return catalog::find_table(db.cat, q[t0..pos]); }
+                return -1;
+            }
+            continue;
+        }
+        pos = pos + 1;
+    }
+    return -1;
+}
+
 fn check_role_allowed(db: sql_exec::Database&, cs: const ClientState&, q: const u8[:]) -> bool {
     if cs.role_is_super { return true; }
     let ridx = catalog::find_role(db.cat, cs.role_name[0..cs.role_len]);
     if ridx < 0 { return false; }
     if db.cat.roles[ridx].is_superuser { return true; }
-    let privs = db.cat.roles[ridx].privs;
+    let global_privs = db.cat.roles[ridx].privs;
     // Skip leading whitespace AND `-- ...` line comments before extracting command keyword.
     var lo: i64 = 0;
     while lo < q.len {
@@ -810,10 +845,17 @@ fn check_role_allowed(db: sql_exec::Database&, cs: const ClientState&, q: const 
        catalog::str_eq_ci(kw, "DESCRIBE") || catalog::str_eq_ci(kw, "DISCARD") {
         return true;
     }
-    if catalog::str_eq_ci(kw, "SELECT") { return (privs & catalog::PRIV_SELECT) != 0; }
-    if catalog::str_eq_ci(kw, "INSERT") { return (privs & catalog::PRIV_INSERT) != 0; }
-    if catalog::str_eq_ci(kw, "UPDATE") { return (privs & catalog::PRIV_UPDATE) != 0; }
-    if catalog::str_eq_ci(kw, "DELETE") { return (privs & catalog::PRIV_DELETE) != 0; }
+    var needed: u8 = 0;
+    if catalog::str_eq_ci(kw, "SELECT") { needed = catalog::PRIV_SELECT; }
+    else if catalog::str_eq_ci(kw, "INSERT") { needed = catalog::PRIV_INSERT; }
+    else if catalog::str_eq_ci(kw, "UPDATE") { needed = catalog::PRIV_UPDATE; }
+    else if catalog::str_eq_ci(kw, "DELETE") { needed = catalog::PRIV_DELETE; }
+    else { return false; }
+    if (global_privs & needed) != 0 { return true; }
+    let ti = find_dml_target_table(db, q, kw, hi);
+    if ti >= 0 {
+        return (db.cat.roles[ridx].table_privs[ti] & needed) != 0;
+    }
     return false;
 }
 

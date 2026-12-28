@@ -34,6 +34,8 @@ struct RoleDef {
     is_superuser: bool,
     can_login: bool,
     privs: u8,
+    // Per-table ACL bitmasks (indexed by Catalog.tables index; persisted in "ACL1" trailer).
+    table_privs: u8[64],
 }
 
 // Column constraint flags (bitmask)
@@ -106,6 +108,7 @@ fn empty_role() -> RoleDef {
         is_superuser: false,
         can_login: true,
         privs: 0,
+        table_privs: [0; 64],
     };
 }
 
@@ -360,6 +363,33 @@ fn save(cat: Catalog&, bp: buffer::BufferPool&, dm: disk::DiskManager&) -> bool 
         }
     }
 
+    // Backward-compatible per-table ACL section ("ACL1" = 0x314C4341).
+    var acl_cnt: u32 = 0;
+    for r in cat.role_count {
+        for t in cat.table_count {
+            if !cat.tables[t].dropped && cat.roles[r].table_privs[t] != 0 {
+                acl_cnt = acl_cnt + 1;
+            }
+        }
+    }
+    if acl_cnt > 0 {
+        codec::put_u32le(tmp4[0..4], 0, 0x314C4341);
+        for b in 4 { payload.push(tmp4[b]); }
+        codec::put_u32le(tmp4[0..4], 0, acl_cnt);
+        for b in 4 { payload.push(tmp4[b]); }
+        for r in cat.role_count {
+            for t in cat.table_count {
+                if !cat.tables[t].dropped && cat.roles[r].table_privs[t] != 0 {
+                    codec::put_u32le(tmp4[0..4], 0, r as u32);
+                    for b in 4 { payload.push(tmp4[b]); }
+                    codec::put_u32le(tmp4[0..4], 0, remap[t] as u32);
+                    for b in 4 { payload.push(tmp4[b]); }
+                    payload.push(cat.roles[r].table_privs[t]);
+                }
+            }
+        }
+    }
+
     if dm.catalog_root_page == 0 {
         let f, pid, ok = buffer::new_page(bp, dm, page::TYPE_META);
         if !ok { return false; }
@@ -539,6 +569,26 @@ fn load(bp: buffer::BufferPool&, dm: disk::DiskManager&) -> Catalog, bool {
                 if cat.role_count < MAX_ROLES {
                     cat.roles[cat.role_count] = rl;
                     cat.role_count = cat.role_count + 1;
+                }
+            }
+        }
+    }
+    // Optional per-table ACL section ("ACL1").
+    if pos + 8 <= raw.len && codec::get_u32le(raw, pos) == 0x314C4341 {
+        pos = pos + 4;
+        let acnt = codec::get_u32le(raw, pos) as i64;
+        pos = pos + 4;
+        if acnt >= 0 && acnt <= MAX_ROLES * MAX_TABLES {
+            for _ in acnt {
+                if pos + 9 > raw.len {
+                    buffer::unpin_page(bp, f, false);
+                    return cat, false;
+                }
+                let r_i = codec::get_u32le(raw, pos) as i64; pos = pos + 4;
+                let t_i = codec::get_u32le(raw, pos) as i64; pos = pos + 4;
+                let pmask = raw[pos]; pos = pos + 1;
+                if r_i >= 0 && r_i < cat.role_count && t_i >= 0 && t_i < cat.table_count {
+                    cat.roles[r_i].table_privs[t_i] = pmask;
                 }
             }
         }

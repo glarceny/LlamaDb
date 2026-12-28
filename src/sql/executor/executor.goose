@@ -3839,6 +3839,7 @@ fn try_exec_rbac_ddl(db: Database&, sql: const u8[:]) -> QueryResult, bool {
         let mask, mok = parse_priv_mask(sql, pos);
         if !mok { return err_msg("expected SELECT, INSERT, UPDATE, DELETE, or ALL"), true; }
         if !fp_eat_kw(sql, pos, "ON") { return err_msg("expected ON"), true; }
+        var target_ti: i64 = -1;
         if fp_eat_kw(sql, pos, "ALL") {
             if !fp_eat_kw(sql, pos, "TABLES") { return err_msg("expected TABLES after ON ALL"), true; }
             if fp_eat_kw(sql, pos, "IN") {
@@ -3848,8 +3849,10 @@ fn try_exec_rbac_ddl(db: Database&, sql: const u8[:]) -> QueryResult, bool {
             }
         } else {
             let _ = fp_eat_kw(sql, pos, "TABLE");
-            let _, _, tok = fp_read_ident(sql, pos);
+            let t0, t1, tok = fp_read_ident(sql, pos);
             if !tok { return err_msg("expected table name"), true; }
+            target_ti = catalog::find_table(db.cat, sql[t0..t1]);
+            if target_ti < 0 { return err_msg("table not found"), true; }
         }
         let prep_kw = if is_grant { "TO" } else { "FROM" };
         if !fp_eat_kw(sql, pos, prep_kw) {
@@ -3859,10 +3862,18 @@ fn try_exec_rbac_ddl(db: Database&, sql: const u8[:]) -> QueryResult, bool {
         if !rok { return err_msg("expected role name"), true; }
         let ridx = catalog::find_role(db.cat, sql[r0..r1]);
         if ridx < 0 { return err_msg("role does not exist"), true; }
-        if is_grant {
-            db.cat.roles[ridx].privs = db.cat.roles[ridx].privs | mask;
+        if target_ti >= 0 {
+            if is_grant {
+                db.cat.roles[ridx].table_privs[target_ti] = db.cat.roles[ridx].table_privs[target_ti] | mask;
+            } else {
+                db.cat.roles[ridx].table_privs[target_ti] = db.cat.roles[ridx].table_privs[target_ti] & (mask ^ 0xFF);
+            }
         } else {
-            db.cat.roles[ridx].privs = db.cat.roles[ridx].privs & (mask ^ 0xFF);
+            if is_grant {
+                db.cat.roles[ridx].privs = db.cat.roles[ridx].privs | mask;
+            } else {
+                db.cat.roles[ridx].privs = db.cat.roles[ridx].privs & (mask ^ 0xFF);
+            }
         }
         catalog::save(db.cat, db.bp, db.dm);
         buffer::flush_all(db.bp, db.dm);

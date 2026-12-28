@@ -136,12 +136,18 @@ def main():
                                       env=e, capture_output=True, text=True, timeout=10)
 
             assert "permission denied" in qrole2("analyst", "newpw", "SELECT COUNT(*) FROM items;").stderr
-            assert qa2("GRANT SELECT ON ALL TABLES TO analyst;").returncode == 0
+            assert qa2("CREATE TABLE secret_notes (id INT PRIMARY KEY, body TEXT);").returncode == 0
+            assert qa2("INSERT INTO secret_notes VALUES (1, 'classified');").returncode == 0
+            # Per-table ACL: grant SELECT on items ONLY (secret_notes must stay denied!)
+            assert qa2("GRANT SELECT ON items TO analyst;").returncode == 0
             assert qrole2("analyst", "newpw", "SELECT COUNT(*) FROM items;").stdout.strip() == "4"
+            assert "permission denied" in qrole2("analyst", "newpw", "SELECT body FROM secret_notes;").stderr
+            assert qa2("REVOKE SELECT ON items FROM analyst;").returncode == 0
+            assert "permission denied" in qrole2("analyst", "newpw", "SELECT COUNT(*) FROM items;").stderr
             assert qa2("DROP ROLE analyst;").returncode == 0
             assert qa2("DROP ROLE IF EXISTS analyst;").returncode == 0
             assert qa2("DROP ROLE disabled;").returncode == 0
-            ok("RBAC roles, passwords, and privileges persist across restart (ROL1)")
+            ok("RBAC roles, SCRAM verifiers (ROL2), and per-table ACL (ACL1) persist across restart")
         finally:
             p2.terminate()
             p2.wait(timeout=5)
