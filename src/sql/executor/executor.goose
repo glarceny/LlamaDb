@@ -1839,12 +1839,180 @@ fn try_fast_pk_select(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     return res, true;
 }
 
+// Zero-allocation single-table aggregate fast path (no WHERE/GROUP BY/JOIN).
+// Reads ONLY the target column bytes directly from the slotted page buffer —
+// eliminates ~4.5 KB Row struct allocation per tuple and 38 KB Statement struct.
+fn try_fast_agg(db: Database&, sql: const u8[:]) -> QueryResult, bool {
+    var pos: i64 = 0;
+    if !fp_eat_kw(sql, pos, "SELECT") { return err_msg(""), false; }
+
+    var agg_kind: u8 = sql_ast::AGG_NONE;
+    if fp_eat_kw(sql, pos, "COUNT") { agg_kind = sql_ast::AGG_COUNT_STAR; }
+    else if fp_eat_kw(sql, pos, "SUM") { agg_kind = sql_ast::AGG_SUM; }
+    else if fp_eat_kw(sql, pos, "AVG") { agg_kind = sql_ast::AGG_AVG; }
+    else if fp_eat_kw(sql, pos, "MIN") { agg_kind = sql_ast::AGG_MIN; }
+    else if fp_eat_kw(sql, pos, "MAX") { agg_kind = sql_ast::AGG_MAX; }
+    else { return err_msg(""), false; }
+
+    fp_skip_ws(sql, pos);
+    if pos >= sql.len || sql[pos] != '(' { return err_msg(""), false; }
+    pos = pos + 1;
+    fp_skip_ws(sql, pos);
+    var col_idx: i64 = -1;
+    var c0: i64 = 0;
+    var c1: i64 = 0;
+    if agg_kind == sql_ast::AGG_COUNT_STAR && pos < sql.len && sql[pos] == '*' {
+        pos = pos + 1;
+    } else if agg_kind == sql_ast::AGG_COUNT_STAR {
+        return err_msg(""), false; // COUNT(col) falls back to full path
+    } else {
+        var cok = false;
+        c0, c1, cok = fp_read_ident(sql, pos);
+        if !cok { return err_msg(""), false; }
+    }
+    fp_skip_ws(sql, pos);
+    if pos >= sql.len || sql[pos] != ')' { return err_msg(""), false; }
+    pos = pos + 1;
+    if !fp_eat_kw(sql, pos, "FROM") { return err_msg(""), false; }
+    let t0, t1, tok = fp_read_ident(sql, pos);
+    if !tok { return err_msg(""), false; }
+    let ti = catalog::find_table(db.cat, sql[t0..t1]);
+    if ti < 0 { return err_msg(""), false; }
+    fp_skip_ws(sql, pos);
+    if pos < sql.len && sql[pos] == ';' { pos = pos + 1; }
+    fp_skip_ws(sql, pos);
+    if pos != sql.len { return err_msg(""), false; }
+
+    if agg_kind != sql_ast::AGG_COUNT_STAR {
+        col_idx = catalog::find_column(db.cat.tables[ti], sql[c0..c1]);
+        if col_idx < 0 || db.cat.tables[ti].columns[col_idx].col_type != catalog::COL_INT {
+            return err_msg(""), false;
+        }
+    }
+
+    var cnt: i64 = 0;
+    var sum: i64 = 0;
+    var mn: i64 = 0;
+    var mx: i64 = 0;
+    var has_val = false;
+    let snap_tx = db.read_snapshot_tx;
+
+    var cur = db.cat.tables[ti].index_root_page;
+    // Descend to leftmost B+Tree leaf.
+    for _ in 64 {
+        if cur == 0 { break; }
+        let f, ok = buffer::fetch_page(db.bp, db.dm, cur);
+        if !ok { return err_msg(""), false; }
+        let leaf = btree::is_leaf(buffer::frame_slice(db.bp, f));
+        if leaf {
+            buffer::unpin_page(db.bp, f, false);
+            break;
+        }
+        let nxt = btree::get_link(buffer::frame_slice(db.bp, f));
+        buffer::unpin_page(db.bp, f, false);
+        cur = nxt;
+    }
+
+    // Walk leaf sibling chain directly without building keys/pages/slots vectors.
+    while cur != 0 {
+        let lf, lok = buffer::fetch_page(db.bp, db.dm, cur);
+        if !lok { break; }
+        let n = btree::get_count(buffer::frame_slice(db.bp, lf));
+        for i in n {
+            let rp = btree::leaf_page(buffer::frame_slice(db.bp, lf), i);
+            let rs = btree::leaf_slot(buffer::frame_slice(db.bp, lf), i);
+            let hf, hok = buffer::fetch_page(db.bp, db.dm, rp);
+            if !hok { continue; }
+            let raw, rok = page::get_tuple(buffer::frame_slice(db.bp, hf), rs as i64);
+            if rok && raw.len >= TUP_HDR_SIZE {
+                let alive = raw[0];
+                var vis = false;
+                if snap_tx == 0 {
+                    vis = alive == 1;
+                } else {
+                    let xmin = codec::get_u64le(raw, 1);
+                    let xmax = codec::get_u64le(raw, 9);
+                    vis = if alive == 1 { xmin != snap_tx } else { xmax == snap_tx && xmin != snap_tx };
+                }
+                if vis {
+                    if agg_kind == sql_ast::AGG_COUNT_STAR {
+                        cnt = cnt + 1;
+                    } else {
+                        // Skip directly to target column without copying any bytes or building Row!
+                        var tp: i64 = TUP_HDR_SIZE;
+                        var found_col = false;
+                        var col_val: i64 = 0;
+                        for ci in col_idx + 1 {
+                            if tp >= raw.len { break; }
+                            let tag = raw[tp];
+                            tp = tp + 1;
+                            if tag == sql_ast::VAL_NULL {
+                                if ci == col_idx { break; }
+                            } else if tag == sql_ast::VAL_INT {
+                                if tp + 8 > raw.len { break; }
+                                if ci == col_idx {
+                                    col_val = codec::get_u64le(raw, tp) as! i64;
+                                    found_col = true;
+                                }
+                                tp = tp + 8;
+                            } else if tag == sql_ast::VAL_BOOL {
+                                if tp + 1 > raw.len { break; }
+                                tp = tp + 1;
+                            } else {
+                                if tp + 4 > raw.len { break; }
+                                let sl = codec::get_u32le(raw, tp) as i64;
+                                tp = tp + 4 + sl;
+                            }
+                        }
+                        if found_col {
+                            cnt = cnt + 1;
+                            sum = sum + col_val;
+                            if !has_val || col_val < mn { mn = col_val; }
+                            if !has_val || col_val > mx { mx = col_val; }
+                            has_val = true;
+                        }
+                    }
+                }
+            }
+            buffer::unpin_page(db.bp, hf, false);
+        }
+        let nxt_leaf = btree::get_link(buffer::frame_slice(db.bp, lf));
+        buffer::unpin_page(db.bp, lf, false);
+        cur = nxt_leaf;
+    }
+
+    var res = ok_msg("SELECT", 1);
+    res.col_count = 1;
+    res.col_types[0] = catalog::COL_INT;
+    let lbl = agg_col_label(agg_kind);
+    res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], lbl);
+    var out_row = empty_row(0);
+    out_row.val_count = 1;
+    if agg_kind == sql_ast::AGG_COUNT_STAR {
+        out_row.values[0] = sql_ast::Value { kind: sql_ast::VAL_INT, int_val: cnt, bool_val: false, text: [0; 256], text_len: 0 };
+    } else if !has_val {
+        out_row.values[0] = sql_ast::null_value();
+    } else if agg_kind == sql_ast::AGG_SUM {
+        out_row.values[0] = sql_ast::Value { kind: sql_ast::VAL_INT, int_val: sum, bool_val: false, text: [0; 256], text_len: 0 };
+    } else if agg_kind == sql_ast::AGG_AVG {
+        out_row.values[0] = sql_ast::Value { kind: sql_ast::VAL_INT, int_val: sum / cnt, bool_val: false, text: [0; 256], text_len: 0 };
+    } else if agg_kind == sql_ast::AGG_MIN {
+        out_row.values[0] = sql_ast::Value { kind: sql_ast::VAL_INT, int_val: mn, bool_val: false, text: [0; 256], text_len: 0 };
+    } else {
+        out_row.values[0] = sql_ast::Value { kind: sql_ast::VAL_INT, int_val: mx, bool_val: false, text: [0; 256], text_len: 0 };
+    }
+    res.rows.push(out_row);
+    return res, true;
+}
+
 fn execute_sql(db: Database&, sql: const u8[:]) -> QueryResult {
     if sql.len > 6 {
         let c0 = sql[0];
         if c0 == 'S' || c0 == 's' {
             let r, hit = try_fast_pk_select(db, sql);
             if hit { return r; }
+            let ra, ahit = try_fast_agg(db, sql);
+            if ahit { return ra; }
         } else if c0 == 'I' || c0 == 'i' {
             let r, hit = try_fast_insert(db, sql);
             if hit { return r; }
