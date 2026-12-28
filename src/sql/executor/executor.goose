@@ -2126,6 +2126,70 @@ fn try_fast_agg(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     return res, true;
 }
 
+// Fast O(log N) single-row DELETE by INT PRIMARY KEY (bypasses 38 KB Statement & full scan).
+fn try_fast_pk_delete(db: Database&, sql: const u8[:]) -> QueryResult, bool {
+    var pos: i64 = 0;
+    if !fp_eat_kw(sql, pos, "DELETE") { return err_msg(""), false; }
+    if !fp_eat_kw(sql, pos, "FROM") { return err_msg(""), false; }
+    let t0, t1, tok = fp_read_ident(sql, pos);
+    if !tok { return err_msg(""), false; }
+    let ti = catalog::find_table(db.cat, sql[t0..t1]);
+    if ti < 0 { return err_msg(""), false; }
+    if !fp_eat_kw(sql, pos, "WHERE") { return err_msg(""), false; }
+    let w0, w1, wok = fp_read_ident(sql, pos);
+    if !wok { return err_msg(""), false; }
+    let pci = catalog::find_column(db.cat.tables[ti], sql[w0..w1]);
+    if pci < 0 { return err_msg(""), false; }
+    if (db.cat.tables[ti].columns[pci].flags & catalog::FLAG_PRIMARY_KEY) == 0 { return err_msg(""), false; }
+    if db.cat.tables[ti].columns[pci].col_type != catalog::COL_INT { return err_msg(""), false; }
+    fp_skip_ws(sql, pos);
+    if pos >= sql.len || sql[pos] != '=' { return err_msg(""), false; }
+    pos = pos + 1;
+    let key_val, kok = fp_read_int(sql, pos);
+    if !kok { return err_msg(""), false; }
+    fp_skip_ws(sql, pos);
+    if pos < sql.len && sql[pos] == ';' { pos = pos + 1; }
+    fp_skip_ws(sql, pos);
+    if pos != sql.len { return err_msg(""), false; }
+
+    let rp, rs, found = btree::search(db.bp, db.dm, db.cat.tables[ti].index_root_page, key_val);
+    if !found { return err_msg(""), false; }
+    let f, fok = buffer::fetch_page(db.bp, db.dm, rp);
+    if !fok { return err_msg(""), false; }
+    let raw, rok = page::get_tuple(buffer::frame_slice(db.bp, f), rs as i64);
+    var matched = false;
+    var row_id: i64 = 0;
+    if rok {
+        let row, dok = decode_tuple(raw, db.cat.tables[ti]);
+        if dok && row.values[pci].kind == sql_ast::VAL_INT && row.values[pci].int_val == key_val {
+            matched = true;
+            row_id = row.row_id;
+        }
+    }
+    buffer::unpin_page(db.bp, f, false);
+    if !matched { return err_msg(""), false; }
+
+    let tid = if db.tm.active { db.tm.current_tx_id } else { 0 };
+    mark_tuple_dead(db, rp, rs, tid);
+    tx::push_undo(db.tm, tx::UndoEntry {
+        kind: tx::UNDO_DELETE,
+        tbl_idx: ti,
+        row_id: row_id,
+        new_page: 0,
+        new_slot: 0,
+        old_page: rp,
+        old_slot: rs,
+    });
+    var empty_p: u8[0] = [];
+    tx::log_op(db.tm, db.wm, wal::REC_DELETE, empty_p[0..0]);
+    if !db.tm.active {
+        catalog::save(db.cat, db.bp, db.dm);
+        buffer::flush_all(db.bp, db.dm);
+        wal::sync(db.wm);
+    }
+    return ok_msg("DELETE 1", 1), true;
+}
+
 fn execute_sql(db: Database&, sql: const u8[:]) -> QueryResult {
     if sql.len > 6 {
         let c0 = sql[0];
@@ -2136,6 +2200,9 @@ fn execute_sql(db: Database&, sql: const u8[:]) -> QueryResult {
             if ahit { return ra; }
         } else if c0 == 'I' || c0 == 'i' {
             let r, hit = try_fast_insert(db, sql);
+            if hit { return r; }
+        } else if c0 == 'D' || c0 == 'd' {
+            let r, hit = try_fast_pk_delete(db, sql);
             if hit { return r; }
         }
     }

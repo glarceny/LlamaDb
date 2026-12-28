@@ -388,4 +388,10 @@ static int32_t pal_tcp_close(int32_t fd) {
     return (int32_t)close(fd);
 }
 
+/* Sleeps for ms milliseconds (used for auth failure backoff against brute-force). */
+static void pal_sleep_ms(int32_t ms) {
+    if (ms <= 0) return;
+    poll(NULL, 0, ms);
+}
+
 #endif /* LLAMADB_PAL_NET_H */

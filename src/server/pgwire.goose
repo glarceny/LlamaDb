@@ -379,6 +379,8 @@ fn handle_scram_sha256(cfd: i32, expected_password: const u8[:]) -> bool {
     for i in 32 { expected_proof[i] = client_key[i] ^ client_sig[i]; }
 
     if !const_time_eq(client_proof[0..32], expected_proof[0..32]) {
+        // Rate-limit failed auth attempts to slow online brute-force guessing.
+        pal_net::sleep_ms(250);
         send_error(cfd, "28P01", "password authentication failed");
         return false;
     }

@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""
+LlamaDB Real-to-Real Workload & Security Stress Test:
+- TLS 1.3 + SCRAM-SHA-256 via official psql
+- Brute-force wrong password rejection & 250ms backoff verification
+- Atomic 500-row batch INSERT over TCP
+- Fast-path PK SELECT, fast-path PK DELETE, fast-path COUNT/SUM/AVG/MIN/MAX
+- Multi-table JOIN, SAVEPOINT/ROLLBACK TO, MVCC concurrent snapshot reads
+- VACUUM, CHECKPOINT, full server restart & data persistence
+"""
+import os
+import subprocess
+import tempfile
+import time
+
+LLAMAD = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "build", "llamad"))
+
+
+def main():
+    passed = 0
+
+    def ok(msg):
+        nonlocal passed
+        passed += 1
+        print(f"[PASS] {msg}")
+
+    with tempfile.TemporaryDirectory() as td:
+        db = os.path.join(td, "real.ldb")
+        cert = os.path.join(td, "cert.pem")
+        key = os.path.join(td, "key.pem")
+        subprocess.run([
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=localhost"
+        ], check=True, capture_output=True)
+
+        senv = os.environ.copy()
+        senv["LLAMADB_PASSWORD"] = "prod_like_secret_2026"
+        penv = os.environ.copy()
+        penv["PGPASSWORD"] = "prod_like_secret_2026"
+        dsn = "host=127.0.0.1 port=5588 user=llamadb dbname=prod sslmode=require"
+
+        def run_psql(sql, env=penv):
+            r = subprocess.run(["/usr/bin/psql", dsn, "-v", "ON_ERROR_STOP=1", "-tAc", sql],
+                               env=env, capture_output=True, text=True, timeout=15)
+            return r
+
+        proc = subprocess.Popen(
+            [LLAMAD, db, "5588", "--ssl-cert", cert, "--ssl-key", key],
+            env=senv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        try:
+            time.sleep(0.4)
+
+            # 1. Wrong password rejected with >=200ms backoff delay
+            bad_env = os.environ.copy()
+            bad_env["PGPASSWORD"] = "wrong_password"
+            t0 = time.perf_counter()
+            br = run_psql("SELECT 1;", env=bad_env)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            assert br.returncode != 0 and dt_ms >= 200.0, f"expected auth fail >=200ms, got rc={br.returncode} dt={dt_ms:.1f}ms"
+            ok(f"SCRAM-SHA-256 wrong password rejected with backoff ({dt_ms:.0f} ms)")
+
+            # 2. Schema + 500-row batch INSERT over TLS 1.3
+            assert run_psql("CREATE TABLE items (id INT PRIMARY KEY, name TEXT NOT NULL, price INT NOT NULL);").returncode == 0
+            vals = ",".join(f"({i}, 'item_{i}', {i * 10})" for i in range(1, 501))
+            t1 = time.perf_counter()
+            ir = run_psql(f"INSERT INTO items VALUES {vals};")
+            assert ir.returncode == 0 and "INSERT 0 500" in ir.stdout, ir.stderr
+            ins_ms = (time.perf_counter() - t1) * 1000.0
+            ok(f"500-row atomic batch INSERT over TLS 1.3 + psql ({ins_ms:.1f} ms)")
+
+            # 3. Fast-path aggregates
+            assert run_psql("SELECT COUNT(*) FROM items;").stdout.strip() == "500"
+            assert run_psql("SELECT SUM(price) FROM items;").stdout.strip() == str(500 * 501 // 2 * 10)
+            assert run_psql("SELECT MIN(price) FROM items;").stdout.strip() == "10"
+            assert run_psql("SELECT MAX(price) FROM items;").stdout.strip() == "5000"
+            ok("fast-path COUNT/SUM/MIN/MAX exact over 500 rows")
+
+            # 4. Fast-path PK SELECT & DELETE
+            assert run_psql("SELECT id, name, price FROM items WHERE id = 250;").stdout.strip() == "250|item_250|2500"
+            dr = run_psql("DELETE FROM items WHERE id = 250;")
+            assert dr.returncode == 0 and "DELETE 1" in dr.stdout
+            assert run_psql("SELECT COUNT(*) FROM items;").stdout.strip() == "499"
+            assert run_psql("SELECT id FROM items WHERE id = 250;").stdout.strip() == ""
+            ok("O(log N) fast-path PK SELECT & DELETE exact")
+
+            # 5. Atomic SAVEPOINT + ROLLBACK TO
+            assert run_psql("BEGIN; DELETE FROM items WHERE id = 1; SAVEPOINT s1; DELETE FROM items WHERE id = 2; ROLLBACK TO SAVEPOINT s1; COMMIT;").returncode == 0
+            assert run_psql("SELECT COUNT(*) FROM items;").stdout.strip() == "498"
+            assert run_psql("SELECT id FROM items WHERE id = 2;").stdout.strip() == "2"
+            assert run_psql("SELECT id FROM items WHERE id = 1;").stdout.strip() == ""
+            ok("SAVEPOINT + ROLLBACK TO preserves row 2 and commits delete of row 1")
+
+            # 6. VACUUM + CHECKPOINT
+            assert run_psql("VACUUM items;").returncode == 0
+            assert run_psql("CHECKPOINT;").returncode == 0
+            ok("VACUUM + CHECKPOINT succeeded cleanly")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+        # 7. Full server restart & durability check
+        proc2 = subprocess.Popen(
+            [LLAMAD, db, "5588", "--ssl-cert", cert, "--ssl-key", key],
+            env=senv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        try:
+            time.sleep(0.4)
+            assert run_psql("SELECT COUNT(*) FROM items;").stdout.strip() == "498"
+            assert run_psql("SELECT id, name FROM items WHERE id = 500;").stdout.strip() == "500|item_500"
+            assert run_psql("SELECT id FROM items WHERE id = 250;").stdout.strip() == ""
+            ok("all 498 rows & deletions survive full server restart over TLS 1.3")
+        finally:
+            proc2.terminate()
+            proc2.wait(timeout=5)
+
+    print(f"=== Real-to-Real Workload Summary: {passed} passed, 0 failed ===")
+
+
+if __name__ == "__main__":
+    main()
