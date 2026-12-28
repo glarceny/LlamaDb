@@ -257,14 +257,14 @@ fn parse_create_table(p: Parser&, toks: const sql_lexer::Token[:]) -> sql_ast::S
         spec.name_len = catalog::copy_name(spec.name[0..64], ct.text[0..ct.text_len]);
         advance(p, toks);
 
-        if eat_kw(p, toks, "INT") || eat_kw(p, toks, "INTEGER") || eat_kw(p, toks, "BIGINT") {
+        if eat_kw(p, toks, "INT") || eat_kw(p, toks, "INTEGER") || eat_kw(p, toks, "BIGINT") || eat_kw(p, toks, "INT4") || eat_kw(p, toks, "INT8") || eat_kw(p, toks, "SMALLINT") {
             spec.col_type = catalog::COL_INT;
-        } else if eat_kw(p, toks, "TEXT") || eat_kw(p, toks, "VARCHAR") || eat_kw(p, toks, "STRING") {
+        } else if eat_kw(p, toks, "TEXT") || eat_kw(p, toks, "VARCHAR") || eat_kw(p, toks, "CHAR") || eat_kw(p, toks, "STRING") || eat_kw(p, toks, "UUID") || eat_kw(p, toks, "TIMESTAMP") || eat_kw(p, toks, "TIMESTAMPTZ") || eat_kw(p, toks, "JSON") || eat_kw(p, toks, "JSONB") {
             spec.col_type = catalog::COL_TEXT;
         } else if eat_kw(p, toks, "BOOL") || eat_kw(p, toks, "BOOLEAN") {
             spec.col_type = catalog::COL_BOOL;
         } else {
-            fail(p, "expected column type (INT, TEXT, or BOOL)");
+            fail(p, "expected column type (INT, TEXT, BOOL, UUID, TIMESTAMP, or JSON)");
             return st, false;
         }
 
@@ -744,10 +744,10 @@ fn parse(sql: const u8[:]) -> sql_ast::Statement, u8[>..], bool {
             var spec = sql_ast::empty_col_spec();
             spec.name_len = catalog::copy_name(spec.name[0..64], ct.text[0..ct.text_len]);
             advance(p, toks);
-            if eat_kw(p, toks, "INT") || eat_kw(p, toks, "INTEGER") || eat_kw(p, toks, "BIGINT") { spec.col_type = catalog::COL_INT; }
-            else if eat_kw(p, toks, "TEXT") || eat_kw(p, toks, "VARCHAR") || eat_kw(p, toks, "STRING") { spec.col_type = catalog::COL_TEXT; }
+            if eat_kw(p, toks, "INT") || eat_kw(p, toks, "INTEGER") || eat_kw(p, toks, "BIGINT") || eat_kw(p, toks, "INT4") || eat_kw(p, toks, "INT8") || eat_kw(p, toks, "SMALLINT") { spec.col_type = catalog::COL_INT; }
+            else if eat_kw(p, toks, "TEXT") || eat_kw(p, toks, "VARCHAR") || eat_kw(p, toks, "CHAR") || eat_kw(p, toks, "STRING") || eat_kw(p, toks, "UUID") || eat_kw(p, toks, "TIMESTAMP") || eat_kw(p, toks, "TIMESTAMPTZ") || eat_kw(p, toks, "JSON") || eat_kw(p, toks, "JSONB") { spec.col_type = catalog::COL_TEXT; }
             else if eat_kw(p, toks, "BOOL") || eat_kw(p, toks, "BOOLEAN") { spec.col_type = catalog::COL_BOOL; }
-            else { fail(p, "expected column type (INT, TEXT, or BOOL)"); return st, err_vec(p), false; }
+            else { fail(p, "expected column type (INT, TEXT, BOOL, UUID, TIMESTAMP, or JSON)"); return st, err_vec(p), false; }
             while true {
                 if eat_kw(p, toks, "UNIQUE") { spec.flags = spec.flags | catalog::FLAG_UNIQUE; }
                 else if eat_kw(p, toks, "NOT") {

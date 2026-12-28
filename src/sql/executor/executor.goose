@@ -2353,6 +2353,82 @@ fn try_pg_compat(db: Database&, sql: const u8[:]) -> QueryResult, bool {
         return ok_msg("DISCARD ALL", 0), true;
     }
     pos = 0;
+    if fp_eat_kw(sql, pos, "DUMP") {
+        // Logical SQL backup: emits re-runnable CREATE TABLE + INSERT statements.
+        var target_ti: i64 = -1;
+        fp_skip_ws(sql, pos);
+        if pos < sql.len && sql[pos] != ';' {
+            let t0, t1, tok = fp_read_ident(sql, pos);
+            if !tok { return err_msg("expected table name or ';' after DUMP"), true; }
+            target_ti = catalog::find_table(db.cat, sql[t0..t1]);
+            if target_ti < 0 { return err_msg("table not found"), true; }
+        }
+        var res = ok_msg("DUMP", 0);
+        res.col_count = 1;
+        res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "sql");
+        res.col_types[0] = catalog::COL_TEXT;
+        for ti in db.cat.table_count {
+            if db.cat.tables[ti].dropped { continue; }
+            if target_ti >= 0 && ti != target_ti { continue; }
+            var ddl: u8[>..] = [];
+            ddl.append("CREATE TABLE ");
+            ddl.append(db.cat.tables[ti].name[0..db.cat.tables[ti].name_len]);
+            ddl.append(" (");
+            for c in db.cat.tables[ti].col_count {
+                if c > 0 { ddl.append(", "); }
+                let col = db.cat.tables[ti].columns[c];
+                ddl.append(col.name[0..col.name_len]);
+                ddl.push(' ');
+                ddl.append(catalog::type_name(col.col_type));
+                if (col.flags & catalog::FLAG_PRIMARY_KEY) != 0 { ddl.append(" PRIMARY KEY"); }
+                else {
+                    if (col.flags & catalog::FLAG_UNIQUE) != 0 { ddl.append(" UNIQUE"); }
+                    if (col.flags & catalog::FLAG_NOT_NULL) != 0 { ddl.append(" NOT NULL"); }
+                }
+            }
+            ddl.append(");");
+            var dr = empty_row(0);
+            dr.values[0].kind = sql_ast::VAL_TEXT;
+            dr.values[0].text_len = catalog::copy_name(dr.values[0].text[0..sql_ast::MAX_TEXT], ddl[0..ddl.len]);
+            dr.val_count = 1;
+            res.rows.push(dr);
+
+            let rows = load_table_rows(db, ti);
+            for ri in rows.len {
+                var ins: u8[>..] = [];
+                ins.append("INSERT INTO ");
+                ins.append(db.cat.tables[ti].name[0..db.cat.tables[ti].name_len]);
+                ins.append(" VALUES (");
+                for c in db.cat.tables[ti].col_count {
+                    if c > 0 { ins.append(", "); }
+                    let v = rows[ri].values[c];
+                    if v.kind == sql_ast::VAL_NULL {
+                        ins.append("NULL");
+                    } else if v.kind == sql_ast::VAL_INT {
+                        format(ins, v.int_val);
+                    } else if v.kind == sql_ast::VAL_BOOL {
+                        ins.append(if v.bool_val { "TRUE" } else { "FALSE" });
+                    } else {
+                        ins.push('\'');
+                        for k in v.text_len {
+                            if v.text[k] == '\'' { ins.push('\''); }
+                            ins.push(v.text[k]);
+                        }
+                        ins.push('\'');
+                    }
+                }
+                ins.append(");");
+                var ir = empty_row(rows[ri].row_id);
+                ir.values[0].kind = sql_ast::VAL_TEXT;
+                ir.values[0].text_len = catalog::copy_name(ir.values[0].text[0..sql_ast::MAX_TEXT], ins[0..ins.len]);
+                ir.val_count = 1;
+                res.rows.push(ir);
+            }
+        }
+        res.affected = res.rows.len;
+        return res, true;
+    }
+    pos = 0;
     if fp_eat_kw(sql, pos, "SHOW") {
         if fp_eat_kw(sql, pos, "SERVER_VERSION") {
             return single_text_res("server_version", "16.0 (LlamaDB 0.1.1.0)"), true;
@@ -2395,6 +2471,39 @@ fn try_pg_compat(db: Database&, sql: const u8[:]) -> QueryResult, bool {
         if fp_eat_kw(sql, pos, "CURRENT_USER") {
             return single_text_res("current_user", "llamadb"), true;
         }
+        if fp_contains_ci(sql, "INFORMATION_SCHEMA.COLUMNS") {
+            var res = ok_msg("SELECT", 0);
+            res.col_count = 4;
+            res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "table_name");
+            res.col_names[1].len = catalog::copy_name(res.col_names[1].data[0..64], "column_name");
+            res.col_names[2].len = catalog::copy_name(res.col_names[2].data[0..64], "data_type");
+            res.col_names[3].len = catalog::copy_name(res.col_names[3].data[0..64], "is_nullable");
+            res.col_types[0] = catalog::COL_TEXT;
+            res.col_types[1] = catalog::COL_TEXT;
+            res.col_types[2] = catalog::COL_TEXT;
+            res.col_types[3] = catalog::COL_TEXT;
+            for i in db.cat.table_count {
+                if db.cat.tables[i].dropped { continue; }
+                for c in db.cat.tables[i].col_count {
+                    let col = db.cat.tables[i].columns[c];
+                    var r = empty_row(c);
+                    var v0 = sql_ast::empty_value(); v0.kind = sql_ast::VAL_TEXT;
+                    v0.text_len = catalog::copy_name(v0.text[0..sql_ast::MAX_TEXT], db.cat.tables[i].name[0..db.cat.tables[i].name_len]);
+                    var v1 = sql_ast::empty_value(); v1.kind = sql_ast::VAL_TEXT;
+                    v1.text_len = catalog::copy_name(v1.text[0..sql_ast::MAX_TEXT], col.name[0..col.name_len]);
+                    var v2 = sql_ast::empty_value(); v2.kind = sql_ast::VAL_TEXT;
+                    v2.text_len = catalog::copy_name(v2.text[0..sql_ast::MAX_TEXT], catalog::type_name(col.col_type));
+                    var v3 = sql_ast::empty_value(); v3.kind = sql_ast::VAL_TEXT;
+                    let is_nn = (col.flags & (catalog::FLAG_NOT_NULL | catalog::FLAG_PRIMARY_KEY)) != 0;
+                    v3.text_len = catalog::copy_name(v3.text[0..sql_ast::MAX_TEXT], if is_nn { "NO" } else { "YES" });
+                    r.values[0] = v0; r.values[1] = v1; r.values[2] = v2; r.values[3] = v3;
+                    r.val_count = 4;
+                    res.rows.push(r);
+                }
+            }
+            res.affected = res.rows.len;
+            return res, true;
+        }
         if fp_contains_ci(sql, "PG_CATALOG.PG_TABLES") || fp_contains_ci(sql, "INFORMATION_SCHEMA.TABLES") {
             var res = ok_msg("SELECT", 0);
             res.col_count = 3;
@@ -2425,7 +2534,7 @@ fn try_pg_compat(db: Database&, sql: const u8[:]) -> QueryResult, bool {
 }
 
 fn execute_sql(db: Database&, sql: const u8[:]) -> QueryResult {
-    if sql.len > 6 {
+    if sql.len >= 4 {
         let c0 = sql[0];
         if c0 == 'S' || c0 == 's' {
             let r, hit = try_fast_pk_select(db, sql);
