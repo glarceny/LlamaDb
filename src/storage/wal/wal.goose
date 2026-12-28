@@ -14,6 +14,7 @@ namespace wal;
 
 let HEADER_SIZE: i64 = 32;
 let TRAILER_SIZE: i64 = 4;
+let WAL_BUF_CAP: i64 = 16384; // 16 KB flat write buffer for batched group writes
 
 let REC_BEGIN: u8 = 1;
 let REC_INSERT: u8 = 2;
@@ -30,6 +31,8 @@ struct WalManager {
     records_written: u64,
     truncated_bytes: i64,
     uncommitted_txs: u64,
+    buf: u8[16384],
+    buf_len: i64,
     is_open: bool,
 }
 
@@ -41,6 +44,8 @@ fn open(path: const u8[:]) -> WalManager, bool {
         records_written: 0,
         truncated_bytes: 0,
         uncommitted_txs: 0,
+        buf: [0; 16384],
+        buf_len: 0,
         is_open: false,
     };
     let fd = pal_io::file_open(path, 1);
@@ -113,8 +118,18 @@ fn open(path: const u8[:]) -> WalManager, bool {
     return wm, true;
 }
 
+fn flush_buf(wm: WalManager&) -> bool {
+    if !wm.is_open || wm.buf_len == 0 { return true; }
+    let written = pal_io::file_pwrite(wm.fd, wm.buf[0..wm.buf_len], wm.write_offset);
+    if written != wm.buf_len { return false; }
+    wm.write_offset = wm.write_offset + wm.buf_len;
+    wm.buf_len = 0;
+    return true;
+}
+
 fn close(wm: WalManager&) {
     if wm.is_open {
+        flush_buf(wm);
         pal_io::file_sync(wm.fd);
         pal_io::file_close(wm.fd);
         wm.fd = -1;
@@ -126,6 +141,30 @@ fn append(wm: WalManager&, tx_id: u64, prev_lsn: u64, rec_type: u8, payload: con
     if !wm.is_open { return 0, false; }
     let lsn = wm.next_lsn;
     let total = HEADER_SIZE + payload.len + TRAILER_SIZE;
+    // Fast path: stage record directly into flat 16 KB WAL buffer (zero heap alloc, zero syscall).
+    if total <= WAL_BUF_CAP {
+        if wm.buf_len + total > WAL_BUF_CAP {
+            if !flush_buf(wm) { return 0, false; }
+        }
+        let base = wm.buf_len;
+        for i in HEADER_SIZE { wm.buf[base + i] = 0; }
+        codec::put_u64le(wm.buf[base..base + total], 0, lsn);
+        codec::put_u64le(wm.buf[base..base + total], 8, prev_lsn);
+        codec::put_u64le(wm.buf[base..base + total], 16, tx_id);
+        wm.buf[base + 24] = rec_type;
+        codec::put_u32le(wm.buf[base..base + total], 28, payload.len as u32);
+        for i in payload.len {
+            wm.buf[base + HEADER_SIZE + i] = payload[i];
+        }
+        let crc = crc32c::compute(wm.buf[base..base + HEADER_SIZE + payload.len]);
+        codec::put_u32le(wm.buf[base..base + total], HEADER_SIZE + payload.len, crc);
+        wm.buf_len = base + total;
+        wm.next_lsn = lsn + 1;
+        wm.records_written = wm.records_written + 1;
+        return lsn, true;
+    }
+    // Large record fallback: flush buffer first, then write directly.
+    if !flush_buf(wm) { return 0, false; }
     var buf: u8[>..] = [];
     for _ in total { buf.push(0); }
     codec::put_u64le(buf[0..total], 0, lsn);
@@ -148,5 +187,6 @@ fn append(wm: WalManager&, tx_id: u64, prev_lsn: u64, rec_type: u8, payload: con
 
 fn sync(wm: WalManager&) -> bool {
     if !wm.is_open { return false; }
+    if !flush_buf(wm) { return false; }
     return pal_io::file_sync(wm.fd) == 0;
 }

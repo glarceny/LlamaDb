@@ -79,7 +79,7 @@ fn open_db(path: const u8[:]) -> Database, bool {
 
     let dm, dok = disk::open(path);
     var bp = buffer::create();
-    var empty_wm = wal::WalManager { fd: -1, next_lsn: 1, write_offset: 0, records_written: 0, truncated_bytes: 0, uncommitted_txs: 0, is_open: false };
+    var empty_wm = wal::WalManager { fd: -1, next_lsn: 1, write_offset: 0, records_written: 0, truncated_bytes: 0, uncommitted_txs: 0, buf: [0; 16384], buf_len: 0, is_open: false };
     if !dok {
         return Database { dm: dm, bp: bp, wm: empty_wm, tm: tx::create(), cat: catalog::create(), is_open: false }, false;
     }
