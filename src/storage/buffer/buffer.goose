@@ -114,13 +114,11 @@ fn new_page(bp: BufferPool&, dm: disk::DiskManager&, page_type: u16) -> i64, u64
     if !alloc_ok { return -1, 0, false; }
     let start = victim * page::PAGE_SIZE;
     page::init(bp.data[start..start + page::PAGE_SIZE], pid, page_type);
-    if !disk::write_page(dm, pid, bp.data[start..start + page::PAGE_SIZE]) {
-        return -1, 0, false;
-    }
+    // Defer writing until flush/eviction so newly allocated pages are written once.
     bp.meta[victim] = FrameMeta {
         page_id: pid,
         pin_count: 1,
-        dirty: false,
+        dirty: true,
         ref_bit: true,
         valid: true,
     };

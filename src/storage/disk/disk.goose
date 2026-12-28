@@ -25,6 +25,7 @@ struct DiskManager {
     next_page_id: u64,
     catalog_root_page: u64,
     last_checkpoint_lsn: u64,
+    header_dirty: bool,
     is_open: bool,
 }
 
@@ -55,7 +56,11 @@ fn flush_header(dm: DiskManager&) -> bool {
     let crc = crc32c::compute_skip4(hdr[0..page::PAGE_SIZE], HEADER_CRC_OFF);
     codec::put_u32le(hdr[0..page::PAGE_SIZE], HEADER_CRC_OFF, crc);
     let written = pal_io::file_pwrite(dm.fd, hdr[0..page::PAGE_SIZE], 0);
-    return written == page::PAGE_SIZE;
+    if written == page::PAGE_SIZE {
+        dm.header_dirty = false;
+        return true;
+    }
+    return false;
 }
 
 // Opens an existing LlamaDB file, or initializes a fresh one if empty/missing.
@@ -65,6 +70,7 @@ fn open(path: const u8[:]) -> DiskManager, bool {
         next_page_id: 1,
         catalog_root_page: 0,
         last_checkpoint_lsn: 0,
+        header_dirty: false,
         is_open: false,
     };
     let fd = pal_io::file_open(path, 1);
@@ -130,9 +136,7 @@ fn allocate_page(dm: DiskManager&) -> u64, bool {
     if !dm.is_open { return 0, false; }
     let pid = dm.next_page_id;
     dm.next_page_id = pid + 1;
-    if !flush_header(dm) {
-        return 0, false;
-    }
+    dm.header_dirty = true;
     return pid, true;
 }
 
@@ -156,5 +160,8 @@ fn read_page(dm: DiskManager&, page_id: u64, buf: u8[:]) -> bool {
 
 fn sync(dm: DiskManager&) -> bool {
     if !dm.is_open { return false; }
+    if dm.header_dirty {
+        if !flush_header(dm) { return false; }
+    }
     return pal_io::file_sync(dm.fd) == 0;
 }
