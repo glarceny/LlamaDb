@@ -326,6 +326,10 @@ fn handle_scram_sha256(cfd: i32, expected_password: const u8[:]) -> bool {
     if p_pos < 0 { return false; }
     let client_final_wo_proof = cf2[0..p_pos];
     let proof_b64 = cf2[p_pos + 3..l2];
+    if proof_b64.len != 44 {
+        send_error(cfd, "28P01", "invalid SCRAM proof length");
+        return false;
+    }
     var client_proof: u8[32] = [0; 32];
     if pal_crypto::base64_decode(proof_b64, client_proof[0..32]) != 32 {
         send_error(cfd, "28P01", "invalid SCRAM proof encoding");
@@ -471,6 +475,9 @@ fn count_placeholders(sql: const u8[:]) -> i64 {
 fn is_raw_literal(s: const u8[:]) -> bool {
     if s.len == 0 { return false; }
     if catalog::str_eq_ci(s, "TRUE") || catalog::str_eq_ci(s, "FALSE") { return true; }
+    // Keep leading-zero strings (e.g. '00123', phone numbers) quoted as TEXT.
+    if s.len > 1 && s[0] == '0' { return false; }
+    if s.len > 2 && s[0] == '-' && s[1] == '0' { return false; }
     var i: i64 = 0;
     if s[0] == '-' {
         if s.len == 1 { return false; }
@@ -511,7 +518,9 @@ fn bind_params(
             if n >= 1 && n <= param_count {
                 let idx = n - 1;
                 let pl = param_len[idx];
-                if pl >= 0 {
+                if pl < 0 {
+                    out.append("NULL");
+                } else {
                     let pv = param_buf[param_off[idx]..param_off[idx] + pl];
                     if is_raw_literal(pv) {
                         out.append(pv);

@@ -146,13 +146,26 @@ fn tokenize(input: const u8[:]) -> Token[>..], bool {
                 i = i + 1;
             }
             var val: i64 = 0;
+            var overflow = false;
             while i < n && is_digit(input[i]) {
-                val = val * 10 + (input[i] - '0');
+                let d: i64 = input[i] - '0';
+                // Guard against signed 64-bit integer overflow (i64::MAX = 9223372036854775807)
+                let max_div: i64 = if neg { 922337203685477580 } else { 922337203685477580 };
+                let max_rem: i64 = if neg { 8 } else { 7 };
+                if val > max_div || (val == max_div && d > max_rem) {
+                    overflow = true;
+                    break;
+                }
+                val = val * 10 + d;
                 if t.text_len < MAX_TOK_TEXT {
                     t.text[t.text_len] = input[i];
                     t.text_len = t.text_len + 1;
                 }
                 i = i + 1;
+            }
+            if overflow {
+                toks.push(make_tok(TOK_ERROR, "integer literal out of 64-bit range", 0));
+                return toks, false;
             }
             if neg { val = -val; }
             t.int_val = val;
