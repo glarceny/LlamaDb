@@ -1,5 +1,6 @@
-// LlamaDB v0.0.1.0 package root — re-exports all engine modules.
+// LlamaDB package root — re-exports core engine & server modules.
 import pal.io.io;
+import pal.net.net;
 import src.common.crc32c;
 import src.common.codec;
 import src.storage.page.page;
@@ -13,3 +14,4 @@ import src.sql.lexer.lexer;
 import src.sql.ast.ast;
 import src.sql.parser.parser;
 import src.sql.executor.executor;
+import src.server.pgwire;

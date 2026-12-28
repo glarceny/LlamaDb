@@ -1,0 +1,9 @@
+// LlamaDB Platform Abstraction Layer — TCP Networking bindings (Goose side)
+namespace pal_net;
+
+extern fn tcp_listen(port: i32, bind_all: i32) -> i32 = "pal_tcp_listen";
+extern fn tcp_accept(listen_fd: i32) -> i32 = "pal_tcp_accept";
+extern fn tcp_read(fd: i32, buf: u8[:]) -> i64 = "pal_tcp_read";
+extern fn tcp_read_exact(fd: i32, buf: u8[:]) -> i64 = "pal_tcp_read_exact";
+extern fn tcp_write_all(fd: i32, buf: const u8[:]) -> i64 = "pal_tcp_write_all";
+extern fn tcp_close(fd: i32) -> i32 = "pal_tcp_close";

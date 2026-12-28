@@ -3,20 +3,27 @@ CC ?= cc
 CFLAGS ?= -O2 -Wall -Wextra -Wno-unused-function -Wno-attributes -Wno-unused-variable -Wno-unused-const-variable
 BUILD_DIR := build
 
-.PHONY: all check test test-storage test-v0010 build-cli clean
+.PHONY: all check test test-storage test-v0010 test-pgwire build-cli build-server clean
 
-all: build-cli test
+all: build-cli build-server test
 
 check:
 	$(GOOSE) check tests/unit/test_storage.goose
 	$(GOOSE) check tests/unit/test_v0010.goose
 	$(GOOSE) check src/cli/llamasql.goose
+	$(GOOSE) check src/cli/llamad.goose
 
 build-cli:
 	@mkdir -p $(BUILD_DIR)
 	$(GOOSE) --emit-runtime $(BUILD_DIR)/goose_runtime.c
 	$(GOOSE) --include pal/io/pal_io.h -o $(BUILD_DIR)/llamasql.c src/cli/llamasql.goose
 	$(CC) $(CFLAGS) $(BUILD_DIR)/llamasql.c $(BUILD_DIR)/goose_runtime.c -o $(BUILD_DIR)/llamasql -lm -pthread
+
+build-server:
+	@mkdir -p $(BUILD_DIR)
+	$(GOOSE) --emit-runtime $(BUILD_DIR)/goose_runtime.c
+	$(GOOSE) --include pal/io/pal_io.h --include pal/net/pal_net.h -o $(BUILD_DIR)/llamad.c src/cli/llamad.goose
+	$(CC) $(CFLAGS) $(BUILD_DIR)/llamad.c $(BUILD_DIR)/goose_runtime.c -o $(BUILD_DIR)/llamad -lm -pthread
 
 test-storage:
 	@mkdir -p $(BUILD_DIR)
@@ -32,7 +39,10 @@ test-v0010:
 	$(CC) $(CFLAGS) $(BUILD_DIR)/test_v0010.c $(BUILD_DIR)/goose_runtime.c -o $(BUILD_DIR)/test_v0010 -lm -pthread
 	./$(BUILD_DIR)/test_v0010
 
-test: test-storage test-v0010
+test-pgwire: build-server
+	python3 tests/integration/test_pgwire.py
+
+test: test-storage test-v0010 test-pgwire
 
 clean:
 	rm -rf $(BUILD_DIR)

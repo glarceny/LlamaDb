@@ -203,32 +203,89 @@ fn parse_insert(p: Parser&, toks: const sql_lexer::Token[:]) -> sql_ast::Stateme
     return st, true;
 }
 
+fn parse_agg(p: Parser&, toks: const sql_lexer::Token[:], st: sql_ast::Statement&) -> bool, bool {
+    var ak: u8 = sql_ast::AGG_NONE;
+    if eat_kw(p, toks, "COUNT") { ak = sql_ast::AGG_COUNT; }
+    else if eat_kw(p, toks, "SUM") { ak = sql_ast::AGG_SUM; }
+    else if eat_kw(p, toks, "AVG") { ak = sql_ast::AGG_AVG; }
+    else if eat_kw(p, toks, "MIN") { ak = sql_ast::AGG_MIN; }
+    else if eat_kw(p, toks, "MAX") { ak = sql_ast::AGG_MAX; }
+    else { return false, true; }
+
+    if cur(p, toks).kind != sql_lexer::TOK_LPAREN {
+        fail(p, "expected '(' after aggregate function");
+        return true, false;
+    }
+    advance(p, toks);
+    if ak == sql_ast::AGG_COUNT && cur(p, toks).kind == sql_lexer::TOK_STAR {
+        st.agg_kind = sql_ast::AGG_COUNT_STAR;
+        advance(p, toks);
+    } else {
+        let ct = cur(p, toks);
+        if ct.kind != sql_lexer::TOK_IDENT {
+            fail(p, "expected column name inside aggregate function");
+            return true, false;
+        }
+        st.agg_kind = ak;
+        st.agg_col_len = catalog::copy_name(st.agg_col[0..64], ct.text[0..ct.text_len]);
+        advance(p, toks);
+    }
+    if cur(p, toks).kind != sql_lexer::TOK_RPAREN {
+        fail(p, "expected ')' after aggregate argument");
+        return true, false;
+    }
+    advance(p, toks);
+    return true, true;
+}
+
 fn parse_select(p: Parser&, toks: const sql_lexer::Token[:]) -> sql_ast::Statement, bool {
     var st = sql_ast::empty_stmt();
     st.kind = sql_ast::STMT_SELECT;
+    // Literal SELECT without FROM: SELECT VERSION() | SELECT 1 | SELECT 'hi'
+    if is_kw(p, toks, "VERSION") {
+        advance(p, toks);
+        if cur(p, toks).kind == sql_lexer::TOK_LPAREN {
+            advance(p, toks);
+            if cur(p, toks).kind == sql_lexer::TOK_RPAREN { advance(p, toks); }
+        }
+        st.kind = sql_ast::STMT_SELECT_EXPR;
+        st.expr_is_version = true;
+        return st, true;
+    }
+    if cur(p, toks).kind == sql_lexer::TOK_INT || cur(p, toks).kind == sql_lexer::TOK_STR || is_kw(p, toks, "TRUE") || is_kw(p, toks, "FALSE") {
+        let v, vok = parse_value(p, toks);
+        if !vok { return st, false; }
+        st.kind = sql_ast::STMT_SELECT_EXPR;
+        st.expr_val = v;
+        return st, true;
+    }
     if cur(p, toks).kind == sql_lexer::TOK_STAR {
         st.select_all = true;
         advance(p, toks);
     } else {
-        while true {
-            if st.select_col_count >= catalog::MAX_COLS {
-                fail(p, "too many columns in SELECT (max 16)");
-                return st, false;
-            }
-            let ct = cur(p, toks);
-            if ct.kind != sql_lexer::TOK_IDENT {
-                fail(p, "expected column name or '*' in SELECT");
-                return st, false;
-            }
-            var nb = sql_ast::empty_name();
-            nb.len = catalog::copy_name(nb.data[0..64], ct.text[0..ct.text_len]);
-            st.select_cols[st.select_col_count] = nb;
-            st.select_col_count = st.select_col_count + 1;
-            advance(p, toks);
-            if cur(p, toks).kind == sql_lexer::TOK_COMMA {
+        let was_agg, aok = parse_agg(p, toks, st);
+        if !aok { return st, false; }
+        if !was_agg {
+            while true {
+                if st.select_col_count >= catalog::MAX_COLS {
+                    fail(p, "too many columns in SELECT (max 16)");
+                    return st, false;
+                }
+                let ct = cur(p, toks);
+                if ct.kind != sql_lexer::TOK_IDENT {
+                    fail(p, "expected column name or '*' in SELECT");
+                    return st, false;
+                }
+                var nb = sql_ast::empty_name();
+                nb.len = catalog::copy_name(nb.data[0..64], ct.text[0..ct.text_len]);
+                st.select_cols[st.select_col_count] = nb;
+                st.select_col_count = st.select_col_count + 1;
                 advance(p, toks);
-            } else {
-                break;
+                if cur(p, toks).kind == sql_lexer::TOK_COMMA {
+                    advance(p, toks);
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -366,6 +423,16 @@ fn parse(sql: const u8[:]) -> sql_ast::Statement, u8[>..], bool {
     }
     else if eat_kw(p, toks, "INSERT") { st, ok = parse_insert(p, toks); }
     else if eat_kw(p, toks, "SELECT") { st, ok = parse_select(p, toks); }
+    else if eat_kw(p, toks, "EXPLAIN") {
+        if !expect_kw(p, toks, "SELECT", "expected SELECT after EXPLAIN") {
+            var e: u8[>..] = [];
+            for i in p.err_len { e.push(p.err[i]); }
+            return st, e, false;
+        }
+        st, ok = parse_select(p, toks);
+        st.is_explain = true;
+    }
+    else if eat_kw(p, toks, "SET") { st.kind = sql_ast::STMT_SET; ok = true; }
     else if eat_kw(p, toks, "UPDATE") { st, ok = parse_update(p, toks); }
     else if eat_kw(p, toks, "DELETE") { st, ok = parse_delete(p, toks); }
     else if eat_kw(p, toks, "BEGIN") { st.kind = sql_ast::STMT_BEGIN; ok = true; }

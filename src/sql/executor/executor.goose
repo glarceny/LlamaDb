@@ -35,6 +35,7 @@ struct QueryResult {
     message: u8[128],
     msg_len: i64,
     col_names: sql_ast::NameBuf[16],
+    col_types: u8[16],
     col_count: i64,
     affected: i64,
     rows: Row[>..],
@@ -50,6 +51,7 @@ fn ok_msg(msg: const u8[:], affected: i64) -> QueryResult {
         message: [0; 128],
         msg_len: 0,
         col_names: [sql_ast::empty_name(); 16],
+        col_types: [catalog::COL_TEXT; 16],
         col_count: 0,
         affected: affected,
         rows: [],
@@ -260,6 +262,29 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         if !tx::rollback(db.tm, db.wm) { return err_msg("no active transaction"); }
         return ok_msg("ROLLBACK", 0);
     }
+    if st.kind == sql_ast::STMT_SET {
+        return ok_msg("SET", 0);
+    }
+    if st.kind == sql_ast::STMT_SELECT_EXPR {
+        var res = ok_msg("SELECT 1", 1);
+        var r = empty_row(1);
+        if st.expr_is_version {
+            res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "version");
+            res.col_types[0] = catalog::COL_TEXT;
+            var v = sql_ast::empty_value();
+            v.kind = sql_ast::VAL_TEXT;
+            v.text_len = catalog::copy_name(v.text[0..sql_ast::MAX_TEXT], "LlamaDB 0.0.1.0 (Goose systems engine, PG wire v3)");
+            r.values[0] = v;
+        } else {
+            res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "?column?");
+            res.col_types[0] = st.expr_val.kind;
+            r.values[0] = st.expr_val;
+        }
+        res.col_count = 1;
+        r.val_count = 1;
+        res.rows.push(r);
+        return res;
+    }
     if st.kind == sql_ast::STMT_SHOW_TABLES {
         var res = ok_msg("OK", 0);
         res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "table_name");
@@ -345,13 +370,83 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             order_idx = catalog::find_column(db.cat.tables[ti], st.order_col[0..st.order_col_len]);
             if order_idx < 0 { return err_msg("unknown column in ORDER BY clause"); }
         }
+        if st.is_explain {
+            var plan = ok_msg("EXPLAIN", 0);
+            plan.col_names[0].len = catalog::copy_name(plan.col_names[0].data[0..64], "QUERY PLAN");
+            plan.col_types[0] = catalog::COL_TEXT;
+            plan.col_count = 1;
+            var line: u8[>..] = [];
+            format(line, "BTreeIndexScan on ", st.table_name[0..st.table_len], " (root_page=", db.cat.tables[ti].index_root_page, ")");
+            var r0 = empty_row(1);
+            r0.values[0].kind = sql_ast::VAL_TEXT;
+            r0.values[0].text_len = catalog::copy_name(r0.values[0].text[0..sql_ast::MAX_TEXT], line);
+            r0.val_count = 1;
+            plan.rows.push(r0);
+            if st.where_clause.has_where {
+                var fl: u8[>..] = [];
+                format(fl, "  -> Filter on ", st.where_clause.col_name[0..st.where_clause.col_len]);
+                var rf = empty_row(2);
+                rf.values[0].kind = sql_ast::VAL_TEXT;
+                rf.values[0].text_len = catalog::copy_name(rf.values[0].text[0..sql_ast::MAX_TEXT], fl);
+                rf.val_count = 1;
+                plan.rows.push(rf);
+            }
+            if st.agg_kind != sql_ast::AGG_NONE {
+                var ra = empty_row(3);
+                ra.values[0].kind = sql_ast::VAL_TEXT;
+                ra.values[0].text_len = catalog::copy_name(ra.values[0].text[0..sql_ast::MAX_TEXT], "  -> Aggregate");
+                ra.val_count = 1;
+                plan.rows.push(ra);
+            }
+            if st.has_order_by {
+                var sl: u8[>..] = [];
+                format(sl, "  -> Sort by ", st.order_col[0..st.order_col_len], if st.order_desc { " DESC" } else { " ASC" });
+                var rs = empty_row(4);
+                rs.values[0].kind = sql_ast::VAL_TEXT;
+                rs.values[0].text_len = catalog::copy_name(rs.values[0].text[0..sql_ast::MAX_TEXT], sl);
+                rs.val_count = 1;
+                plan.rows.push(rs);
+            }
+            if st.has_limit {
+                var ll: u8[>..] = [];
+                format(ll, "  -> Limit ", st.limit_val);
+                var rl = empty_row(5);
+                rl.values[0].kind = sql_ast::VAL_TEXT;
+                rl.values[0].text_len = catalog::copy_name(rl.values[0].text[0..sql_ast::MAX_TEXT], ll);
+                rl.val_count = 1;
+                plan.rows.push(rl);
+            }
+            plan.affected = plan.rows.len;
+            return plan;
+        }
+        var agg_idx: i64 = -1;
+        if st.agg_kind != sql_ast::AGG_NONE && st.agg_kind != sql_ast::AGG_COUNT_STAR {
+            agg_idx = catalog::find_column(db.cat.tables[ti], st.agg_col[0..st.agg_col_len]);
+            if agg_idx < 0 { return err_msg("unknown column in aggregate function"); }
+            if (st.agg_kind == sql_ast::AGG_SUM || st.agg_kind == sql_ast::AGG_AVG)
+                && db.cat.tables[ti].columns[agg_idx].col_type != catalog::COL_INT {
+                return err_msg("SUM/AVG require an INT column");
+            }
+        }
         var proj_idx: i64[16] = [0; 16];
         var res = ok_msg("OK", 0);
-        if st.select_all {
+        if st.agg_kind != sql_ast::AGG_NONE {
+            res.col_count = 1;
+            res.col_types[0] = catalog::COL_INT;
+            var cname: u8[>..] = [];
+            if st.agg_kind == sql_ast::AGG_COUNT_STAR { cname.append("count"); }
+            else if st.agg_kind == sql_ast::AGG_COUNT { cname.append("count"); }
+            else if st.agg_kind == sql_ast::AGG_SUM { cname.append("sum"); }
+            else if st.agg_kind == sql_ast::AGG_AVG { cname.append("avg"); }
+            else if st.agg_kind == sql_ast::AGG_MIN { cname.append("min"); res.col_types[0] = db.cat.tables[ti].columns[agg_idx].col_type; }
+            else { cname.append("max"); res.col_types[0] = db.cat.tables[ti].columns[agg_idx].col_type; }
+            res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], cname);
+        } else if st.select_all {
             let cc = db.cat.tables[ti].col_count;
             for c in cc {
                 proj_idx[c] = c;
                 res.col_names[c].len = catalog::copy_name(res.col_names[c].data[0..64], db.cat.tables[ti].columns[c].name[0..db.cat.tables[ti].columns[c].name_len]);
+                res.col_types[c] = db.cat.tables[ti].columns[c].col_type;
             }
             res.col_count = cc;
         } else {
@@ -360,6 +455,7 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
                 if ci < 0 { return err_msg("unknown column in SELECT list"); }
                 proj_idx[c] = ci;
                 res.col_names[c].len = catalog::copy_name(res.col_names[c].data[0..64], db.cat.tables[ti].columns[ci].name[0..db.cat.tables[ti].columns[ci].name_len]);
+                res.col_types[c] = db.cat.tables[ti].columns[ci].col_type;
             }
             res.col_count = st.select_col_count;
         }
@@ -381,6 +477,34 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
                 }
             }
             buffer::unpin_page(db.bp, f, false);
+        }
+        if st.agg_kind != sql_ast::AGG_NONE {
+            var arow = empty_row(1);
+            arow.val_count = 1;
+            if st.agg_kind == sql_ast::AGG_COUNT_STAR || st.agg_kind == sql_ast::AGG_COUNT {
+                arow.values[0] = sql_ast::Value { kind: sql_ast::VAL_INT, int_val: matched.len, bool_val: false, text: [0; 128], text_len: 0 };
+            } else if st.agg_kind == sql_ast::AGG_SUM {
+                var sum: i64 = 0;
+                for i in matched.len { sum = sum + matched[i].values[agg_idx].int_val; }
+                arow.values[0] = sql_ast::Value { kind: sql_ast::VAL_INT, int_val: sum, bool_val: false, text: [0; 128], text_len: 0 };
+            } else if st.agg_kind == sql_ast::AGG_AVG {
+                var sum: i64 = 0;
+                for i in matched.len { sum = sum + matched[i].values[agg_idx].int_val; }
+                let avg = if matched.len > 0 { sum / matched.len } else { 0 };
+                arow.values[0] = sql_ast::Value { kind: sql_ast::VAL_INT, int_val: avg, bool_val: false, text: [0; 128], text_len: 0 };
+            } else if matched.len > 0 {
+                var best = matched[0].values[agg_idx];
+                for i in 1..matched.len {
+                    let cmp = compare_values(matched[i].values[agg_idx], best);
+                    if (st.agg_kind == sql_ast::AGG_MIN && cmp < 0) || (st.agg_kind == sql_ast::AGG_MAX && cmp > 0) {
+                        best = matched[i].values[agg_idx];
+                    }
+                }
+                arow.values[0] = best;
+            }
+            res.rows.push(arow);
+            res.affected = 1;
+            return res;
         }
         if st.has_order_by && matched.len > 1 {
             for i in 1..matched.len {

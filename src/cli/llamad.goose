@@ -1,0 +1,79 @@
+// LlamaDB Server Daemon — llamad (PostgreSQL Wire Protocol v3 over TCP)
+//
+// Usage:
+//   llamad <db_path> [port] [--bind-all]
+import std;
+import os;
+import llamadb from "../..";
+import llamadb.pal.io.io;
+import llamadb.pal.net.net;
+import llamadb.src.common.crc32c;
+import llamadb.src.common.codec;
+import llamadb.src.storage.page.page;
+import llamadb.src.storage.disk.disk;
+import llamadb.src.storage.buffer.buffer;
+import llamadb.src.storage.wal.wal;
+import llamadb.src.tx.tx;
+import llamadb.src.index.btree.btree;
+import llamadb.src.catalog.catalog;
+import llamadb.src.sql.lexer.lexer;
+import llamadb.src.sql.ast.ast;
+import llamadb.src.sql.parser.parser;
+import llamadb.src.sql.executor.executor;
+import llamadb.src.server.pgwire;
+
+fn parse_port(s: const u8[:]) -> i32, bool {
+    if s.len == 0 { return 0, false; }
+    var p: i32 = 0;
+    for i in s.len {
+        if s[i] < '0' || s[i] > '9' { return 0, false; }
+        p = p * 10 + (s[i] - '0');
+    }
+    if p <= 0 || p > 65535 { return 0, false; }
+    return p, true;
+}
+
+fn main() {
+    let argv = args();
+    if argv.len < 2 {
+        print("LlamaDB v0.0.1.0 — llamad TCP server (PostgreSQL Wire Protocol v3)");
+        print("Usage: llamad <db_path> [port] [--bind-all]");
+        return;
+    }
+    let db_path = argv[1];
+    var port: i32 = 5432;
+    var bind_all: i32 = 0;
+    if argv.len >= 3 {
+        let p, pok = parse_port(argv[2]);
+        if !pok { abort("invalid port number (expected 1..65535)"); }
+        port = p;
+    }
+    if argv.len >= 4 && catalog::str_eq(argv[3], "--bind-all") {
+        bind_all = 1;
+    }
+
+    var db, ok = sql_exec::open_db(db_path);
+    if !ok { abort("failed to open LlamaDB database file"); }
+
+    let lfd = pal_net::tcp_listen(port, bind_all);
+    if lfd < 0 {
+        sql_exec::close_db(db);
+        abort("failed to bind TCP listening socket");
+    }
+
+    let host = if bind_all != 0 { "0.0.0.0" } else { "127.0.0.1" };
+    print("LlamaDB v0.0.1.0 server listening on ", host, ":", port, " (PG Wire Protocol v3)");
+    print("Database file: ", db_path);
+    flush_stdout();
+
+    var conn_id: u32 = 1;
+    while true {
+        let cfd = pal_net::tcp_accept(lfd);
+        if cfd < 0 { break; }
+        pgwire::serve_client(db, cfd, conn_id);
+        conn_id = conn_id + 1;
+    }
+
+    pal_net::tcp_close(lfd);
+    sql_exec::close_db(db);
+}

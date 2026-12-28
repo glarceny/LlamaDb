@@ -2,44 +2,44 @@
 
 Open-source, modular relational database management system (RDBMS) built from scratch using **Goose** ([`aardappel/goose`](https://github.com/aardappel/goose)).
 
-> Status: **v0.0.1.0 Released** — 45/45 automated tests passing across Storage, Clock Buffer Pool, B+Tree Index, WAL, Transaction Manager, System Catalog, SQL Engine, and `llamasql` native CLI.
+> Status: **58/58 automated tests passing** — Storage, Clock Buffer Pool, B+Tree Index, WAL, Transaction Manager, System Catalog, SQL Engine (Aggregates + `EXPLAIN`), `llamasql` CLI, dan `llamad` TCP Server (**PostgreSQL Wire Protocol v3**).
 
-## Fitur di v0.0.1.0
-- **Platform Abstraction (`pal/io`):** Minimal POSIX C FFI (`open`, `pread`, `pwrite`, `fdatasync`, `fstat`, `close`, `unlink`). Inti database >90% pure **Goose** dengan struktur data *flat/inline* tanpa GC.
-- **Storage Engine (`src/storage/`):**
-  - 8 KB **Slotted Page** + **CRC32C (Castagnoli)** checksum & deteksi korupsi 1 byte.
-  - **Disk Manager** file `.ldb` dengan Page 0 header (`magic = "LLAMADB\0"`).
-  - **Buffer Pool Manager** (flat slab, pin count, dirty tracking, **Clock eviction**).
-  - **Write-Ahead Log (WAL)** append-only `.wal` dengan LSN, `prev_lsn`, `tx_id`, dan CRC32C per record + recovery saat reopen.
-- **B+Tree Index (`src/index/btree/`):** Page-backed persistent B+Tree (64-way fanout), point lookup, leaf sibling range scan, multi-level leaf & internal splits.
-- **System Catalog (`src/catalog/`):** Metadata tabel & kolom (`INT`, `TEXT`, `BOOL`) tersimpan persisten di dalam file `.ldb`.
-- **SQL Engine (`src/sql/`):** Lexer, flat AST, recursive-descent parser, dan execution engine dengan dukungan:
-  - `CREATE TABLE`, `DROP TABLE`, `SHOW TABLES`
-  - `INSERT INTO ... VALUES`
-  - `SELECT * | cols FROM ... [WHERE col op val] [ORDER BY col [ASC|DESC]] [LIMIT n]`
-  - `UPDATE ... SET ... [WHERE ...]` (MVCC copy-on-write header `xmin`/`xmax`)
-  - `DELETE FROM ... [WHERE ...]`
-  - `BEGIN`, `COMMIT`, `ROLLBACK`
-- **CLI (`src/cli/llamasql.goose`):** Binary native `build/llamasql` dengan mode REPL interaktif (`.tables`, `.schema`, `.stats`, `.help`, `.quit`) dan mode `-c "SQL"`.
+## Arsitektur
+- **100% engine internal buatan sendiri di Goose** (flat inline structs, tanpa GC, tanpa heap allocator tradisional).
+- **Platform Abstraction (`pal/`):** Minimal POSIX C FFI hanya untuk OS I/O (`pal/io`) dan TCP sockets (`pal/net`).
+- **Kompatibel Wire Protocol v3:** `llamad` berbicara format pesan TCP PostgreSQL v3 sehingga developer luar bisa langsung connect memakai `psql`, DBeaver, `psycopg`, `pg`, atau `pgx`.
 
 ## Quick Start
 ```bash
 # Typecheck semua modul Goose
 make check
 
-# Build binary native CLI build/llamasql
+# Build binary native CLI & TCP server
 make build-cli
+make build-server
 
-# Jalankan seluruh test suite (45 tests)
+# Jalankan seluruh test suite (58 tests: unit + real TCP PG v3 integration)
 make test
 
-# Coba langsung lewat CLI
-./build/llamasql mydb.ldb -c "CREATE TABLE users (id INT, name TEXT, score INT);"
-./build/llamasql mydb.ldb -c "INSERT INTO users VALUES (1, 'Alice', 95);"
-./build/llamasql mydb.ldb -c "SELECT * FROM users WHERE score >= 90;"
-./build/llamasql mydb.ldb   # masuk mode REPL interaktif
+# Mode server TCP (PostgreSQL Wire Protocol v3)
+./build/llamad mydb.ldb 5432
+# Lalu connect pakai client PostgreSQL: psql -h 127.0.0.1 -p 5432
+
+# Mode CLI lokal
+./build/llamasql mydb.ldb
 ```
 
+## Fitur SQL yang Sudah Didukung
+- `CREATE TABLE`, `DROP TABLE`, `SHOW TABLES`
+- `INSERT INTO ... VALUES` (termasuk multi-statement `;`)
+- `SELECT * | cols FROM ... [WHERE col op val] [ORDER BY col [ASC|DESC]] [LIMIT n]`
+- `SELECT VERSION()`, `SELECT <literal>`, `SET ...` (kompatibilitas client/ORM)
+- Aggregates: `COUNT(*)`, `COUNT(col)`, `SUM(col)`, `AVG(col)`, `MIN(col)`, `MAX(col)`
+- `EXPLAIN SELECT ...` (menampilkan rencana eksekusi B+Tree)
+- `UPDATE ... SET ... [WHERE ...]` (MVCC copy-on-write `xmin`/`xmax`)
+- `DELETE FROM ... [WHERE ...]`
+- `BEGIN`, `COMMIT`, `ROLLBACK`
+
 ## Dokumentasi
-- [ARCHITECTURE.md](docs/ARCHITECTURE.md) — Rancangan arsitektur lengkap & roadmap jangka panjang menuju protokol PostgreSQL Wire v3.
-- [CONTRIBUTING.md](CONTRIBUTING.md) — Panduan kontribusi open-source.
+- [ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- [CONTRIBUTING.md](CONTRIBUTING.md)

@@ -12,6 +12,17 @@ let STMT_DELETE: u8 = 7;
 let STMT_BEGIN: u8 = 8;
 let STMT_COMMIT: u8 = 9;
 let STMT_ROLLBACK: u8 = 10;
+let STMT_SELECT_EXPR: u8 = 11;
+let STMT_EXPLAIN: u8 = 12;
+let STMT_SET: u8 = 13;
+
+let AGG_NONE: u8 = 0;
+let AGG_COUNT_STAR: u8 = 1;
+let AGG_COUNT: u8 = 2;
+let AGG_SUM: u8 = 3;
+let AGG_AVG: u8 = 4;
+let AGG_MIN: u8 = 5;
+let AGG_MAX: u8 = 6;
 
 let VAL_INT: u8 = 1;
 let VAL_TEXT: u8 = 2;
@@ -67,6 +78,15 @@ struct Statement {
     select_all: bool,
     select_cols: NameBuf[16],
     select_col_count: i64,
+    // Aggregate (single aggregate per SELECT in current slice)
+    agg_kind: u8,
+    agg_col: u8[64],
+    agg_col_len: i64,
+    // Literal SELECT (no FROM)
+    expr_is_version: bool,
+    expr_val: Value,
+    // EXPLAIN wrapper
+    is_explain: bool,
     has_order_by: bool,
     order_col: u8[64],
     order_col_len: i64,
@@ -105,6 +125,12 @@ fn empty_stmt() -> Statement {
         select_all: false,
         select_cols: [empty_name(); 16],
         select_col_count: 0,
+        agg_kind: AGG_NONE,
+        agg_col: [0; 64],
+        agg_col_len: 0,
+        expr_is_version: false,
+        expr_val: empty_value(),
+        is_explain: false,
         has_order_by: false,
         order_col: [0; 64],
         order_col_len: 0,
