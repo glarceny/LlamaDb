@@ -24,6 +24,12 @@ let STMT_DESCRIBE: u8 = 19;
 let STMT_SAVEPOINT: u8 = 20;
 let STMT_ROLLBACK_TO: u8 = 21;
 let STMT_RELEASE_SP: u8 = 22;
+let STMT_TRUNCATE: u8 = 23;
+
+let JOIN_INNER: u8 = 0;
+let JOIN_LEFT: u8 = 1;
+let JOIN_RIGHT: u8 = 2;
+let JOIN_FULL: u8 = 3;
 
 let VAL_INT: u8 = 1;
 let VAL_TEXT: u8 = 2;
@@ -113,19 +119,20 @@ struct Statement {
     // CREATE TABLE
     col_specs: ColSpec[16],
     col_spec_count: i64,
-    // INSERT (optional explicit column list)
+    // INSERT (optional explicit column list + ON CONFLICT DO NOTHING)
     insert_cols: NameBuf[16],
     insert_col_count: i64,
     values: Value[16],
     value_count: i64,
+    on_conflict_nothing: bool,
     // SELECT
     select_all: bool,
     select_distinct: bool,
     select_cols: NameBuf[16],
     select_col_count: i64,
-    // INNER / LEFT JOIN
+    // INNER / LEFT / RIGHT / FULL JOIN
     has_join: bool,
-    join_is_left: bool,
+    join_type: u8,
     join_table: u8[64],
     join_table_len: i64,
     join_left_col: u8[64],
@@ -211,12 +218,13 @@ fn empty_stmt() -> Statement {
         insert_col_count: 0,
         values: [empty_value(); 16],
         value_count: 0,
+        on_conflict_nothing: false,
         select_all: false,
         select_distinct: false,
         select_cols: [empty_name(); 16],
         select_col_count: 0,
         has_join: false,
-        join_is_left: false,
+        join_type: JOIN_INNER,
         join_table: [0; 64],
         join_table_len: 0,
         join_left_col: [0; 64],

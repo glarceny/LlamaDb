@@ -3,7 +3,7 @@ CC ?= cc
 CFLAGS ?= -O2 -Wall -Wextra -Wno-unused-function -Wno-attributes -Wno-unused-variable -Wno-unused-const-variable
 BUILD_DIR := build
 
-.PHONY: all check test test-storage test-v0010 test-advanced test-v2 test-v3 test-pgwire build-cli build-server clean
+.PHONY: all check test test-storage test-v0010 test-advanced test-v2 test-v3 test-v4 test-pgwire build-cli build-server clean
 
 all: build-cli build-server test
 
@@ -13,6 +13,7 @@ check:
 	$(GOOSE) check tests/unit/test_sql_advanced.goose
 	$(GOOSE) check tests/unit/test_sql_v2.goose
 	$(GOOSE) check tests/unit/test_sql_v3.goose
+	$(GOOSE) check tests/unit/test_sql_v4.goose
 	$(GOOSE) check src/cli/llamasql.goose
 	$(GOOSE) check src/cli/llamad.goose
 
@@ -63,10 +64,17 @@ test-v3:
 	$(CC) $(CFLAGS) $(BUILD_DIR)/test_sql_v3.c $(BUILD_DIR)/goose_runtime.c -o $(BUILD_DIR)/test_sql_v3 -lm -pthread
 	./$(BUILD_DIR)/test_sql_v3
 
+test-v4:
+	@mkdir -p $(BUILD_DIR)
+	$(GOOSE) --emit-runtime $(BUILD_DIR)/goose_runtime.c
+	$(GOOSE) --include pal/io/pal_io.h --include pal/net/pal_net.h --include pal/crypto/pal_crypto.h -o $(BUILD_DIR)/test_sql_v4.c tests/unit/test_sql_v4.goose
+	$(CC) $(CFLAGS) $(BUILD_DIR)/test_sql_v4.c $(BUILD_DIR)/goose_runtime.c -o $(BUILD_DIR)/test_sql_v4 -lm -pthread
+	./$(BUILD_DIR)/test_sql_v4
+
 test-pgwire: build-server
 	python3 tests/integration/test_pgwire.py
 
-test: test-storage test-v0010 test-advanced test-v2 test-v3 test-pgwire
+test: test-storage test-v0010 test-advanced test-v2 test-v3 test-v4 test-pgwire
 
 clean:
 	rm -rf $(BUILD_DIR)

@@ -368,6 +368,13 @@ fn parse_insert(p: Parser&, toks: const sql_lexer::Token[:]) -> sql_ast::Stateme
         return st, false;
     }
     advance(p, toks);
+    // Optional: ON CONFLICT DO NOTHING
+    if eat_kw(p, toks, "ON") {
+        if !expect_kw(p, toks, "CONFLICT", "expected CONFLICT after ON") { return st, false; }
+        if !expect_kw(p, toks, "DO", "expected DO after ON CONFLICT") { return st, false; }
+        if !expect_kw(p, toks, "NOTHING", "expected NOTHING after ON CONFLICT DO") { return st, false; }
+        st.on_conflict_nothing = true;
+    }
     return st, true;
 }
 
@@ -488,17 +495,29 @@ fn parse_select(p: Parser&, toks: const sql_lexer::Token[:]) -> sql_ast::Stateme
     st.table_len = catalog::copy_name(st.table_name[0..64], name_t.text[0..name_t.text_len]);
     advance(p, toks);
 
-    // Optional INNER JOIN / LEFT [OUTER] JOIN / JOIN ... ON left_col = right_col
+    // Optional INNER / LEFT [OUTER] / RIGHT [OUTER] / FULL [OUTER] JOIN ... ON
     if eat_kw(p, toks, "INNER") {
         if !expect_kw(p, toks, "JOIN", "expected JOIN after INNER") { return st, false; }
         st.has_join = true;
+        st.join_type = sql_ast::JOIN_INNER;
     } else if eat_kw(p, toks, "LEFT") {
         eat_kw(p, toks, "OUTER");
         if !expect_kw(p, toks, "JOIN", "expected JOIN after LEFT") { return st, false; }
         st.has_join = true;
-        st.join_is_left = true;
+        st.join_type = sql_ast::JOIN_LEFT;
+    } else if eat_kw(p, toks, "RIGHT") {
+        eat_kw(p, toks, "OUTER");
+        if !expect_kw(p, toks, "JOIN", "expected JOIN after RIGHT") { return st, false; }
+        st.has_join = true;
+        st.join_type = sql_ast::JOIN_RIGHT;
+    } else if eat_kw(p, toks, "FULL") {
+        eat_kw(p, toks, "OUTER");
+        if !expect_kw(p, toks, "JOIN", "expected JOIN after FULL") { return st, false; }
+        st.has_join = true;
+        st.join_type = sql_ast::JOIN_FULL;
     } else if eat_kw(p, toks, "JOIN") {
         st.has_join = true;
+        st.join_type = sql_ast::JOIN_INNER;
     }
     if st.has_join {
         let jt = cur(p, toks);
@@ -770,6 +789,15 @@ fn parse(sql: const u8[:]) -> sql_ast::Statement, u8[>..], bool {
             st.table_len = catalog::copy_name(st.table_name[0..64], nt.text[0..nt.text_len]);
             advance(p, toks);
         }
+        ok = true;
+    }
+    else if eat_kw(p, toks, "TRUNCATE") {
+        eat_kw(p, toks, "TABLE");
+        let nt = cur(p, toks);
+        if nt.kind != sql_lexer::TOK_IDENT { fail(p, "expected table name after TRUNCATE"); return st, err_vec(p), false; }
+        st.kind = sql_ast::STMT_TRUNCATE;
+        st.table_len = catalog::copy_name(st.table_name[0..64], nt.text[0..nt.text_len]);
+        advance(p, toks);
         ok = true;
     }
     else if eat_kw(p, toks, "SET") { st.kind = sql_ast::STMT_SET; ok = true; }

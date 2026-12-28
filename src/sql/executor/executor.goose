@@ -759,6 +759,22 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         }
         return ok_msg("RELEASE", 0);
     }
+    if st.kind == sql_ast::STMT_TRUNCATE {
+        if db.tm.active {
+            return err_msg("TRUNCATE cannot run inside a transaction block");
+        }
+        let ti = catalog::find_table(db.cat, st.table_name[0..st.table_len]);
+        if ti < 0 { return err_msg("table not found"); }
+        let new_root, rok = btree::create_tree(db.bp, db.dm);
+        if !rok { return err_msg("failed to allocate B+Tree root page for TRUNCATE"); }
+        db.cat.tables[ti].heap_first_page = 0;
+        db.cat.tables[ti].heap_last_page = 0;
+        db.cat.tables[ti].index_root_page = new_root;
+        db.cat.tables[ti].next_row_id = 1;
+        catalog::save(db.cat, db.bp, db.dm);
+        buffer::flush_all(db.bp, db.dm);
+        return ok_msg("TRUNCATE TABLE", 0);
+    }
     if st.kind == sql_ast::STMT_VACUUM {
         if db.tm.active {
             return err_msg("VACUUM cannot run inside a transaction block");
@@ -939,7 +955,12 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         }
 
         let cerr, cok = check_constraints(db, ti, row_vals[0..cc], -1);
-        if !cok { return err_msg(cerr); }
+        if !cok {
+            if st.on_conflict_nothing {
+                return ok_msg("INSERT 0 0", 0);
+            }
+            return err_msg(cerr);
+        }
 
         let rid = db.cat.tables[ti].next_row_id;
         db.cat.tables[ti].next_row_id = rid + 1;
@@ -1089,6 +1110,8 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             if li < 0 || li >= lcc || ri < 0 || ri >= rcc {
                 return err_msg("unknown column in JOIN ON clause");
             }
+            var right_matched: bool[>..] = [];
+            for _ in right_rows.len { right_matched.push(false); }
             for a in left_rows.len {
                 let lv = left_rows[a].values[li];
                 var any_match = false;
@@ -1098,6 +1121,7 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
                         if rv.kind == sql_ast::VAL_NULL { continue; }
                         if compare_values(lv, rv) == 0 {
                             any_match = true;
+                            right_matched[b] = true;
                             var jr = empty_row(left_rows[a].row_id);
                             var pos: i64 = 0;
                             for c in lcc {
@@ -1113,7 +1137,7 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
                         }
                     }
                 }
-                if !any_match && st.join_is_left {
+                if !any_match && (st.join_type == sql_ast::JOIN_LEFT || st.join_type == sql_ast::JOIN_FULL) {
                     var jr = empty_row(left_rows[a].row_id);
                     var pos: i64 = 0;
                     for c in lcc {
@@ -1121,6 +1145,23 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
                     }
                     for _ in rcc {
                         if pos < 16 { jr.values[pos] = sql_ast::null_value(); pos = pos + 1; }
+                    }
+                    jr.val_count = pos;
+                    if match_where_schema(jr, sch, st.where_clause) {
+                        combined.push(jr);
+                    }
+                }
+            }
+            if st.join_type == sql_ast::JOIN_RIGHT || st.join_type == sql_ast::JOIN_FULL {
+                for b in right_rows.len {
+                    if right_matched[b] { continue; }
+                    var jr = empty_row(right_rows[b].row_id);
+                    var pos: i64 = 0;
+                    for _ in lcc {
+                        if pos < 16 { jr.values[pos] = sql_ast::null_value(); pos = pos + 1; }
+                    }
+                    for c in right_rows[b].val_count {
+                        if pos < 16 { jr.values[pos] = right_rows[b].values[c]; pos = pos + 1; }
                     }
                     jr.val_count = pos;
                     if match_where_schema(jr, sch, st.where_clause) {

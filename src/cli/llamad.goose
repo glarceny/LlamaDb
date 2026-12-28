@@ -45,6 +45,8 @@ fn main() {
     var port: i32 = 5432;
     var bind_all: i32 = 0;
     var password: u8[>..] = [];
+    // Prefer LLAMADB_PASSWORD env var so secrets never appear in `ps aux`.
+    env("LLAMADB_PASSWORD", password);
     var ai: i64 = 2;
     while ai < argv.len {
         if catalog::str_eq(argv[ai], "--bind-all") {
@@ -53,6 +55,7 @@ fn main() {
             ai = ai + 1;
             password.clear();
             password.append(argv[ai]);
+            print("WARNING: --password is visible in process listings; prefer LLAMADB_PASSWORD env var.");
         } else {
             let p, pok = parse_port(argv[ai]);
             if !pok { abort("invalid port number or unknown flag"); }
