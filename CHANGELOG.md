@@ -23,6 +23,7 @@ All notable changes to **LlamaDB** are documented in this file.
 - **O(log N) fast-path PK `UPDATE` & `DELETE`:** Added `try_fast_pk_update()` and `try_fast_pk_delete()` bypassing full-table scans and the 38 KB `Statement` struct, completing the full zero-alloc OLTP CRUD fast-path quad (`INSERT`, `SELECT`, `UPDATE`, `DELETE`, `AGG`).
 
 ### Fixed
+- **`UNIQUE INDEX` enforcement on `UPDATE`:** Enforced uniqueness on `STMT_UPDATE`, routed `try_fast_pk_update()` to the full validator for unique secondary-indexed columns, and rejected trailing tokens after `CREATE INDEX (...)`.
 - **`UPDATE` on `FLOAT64` columns (slow & fast path):** Fixed type check mismatch (`COL_FLOAT=4` vs `VAL_FLOAT=5`) and added `INT`→`FLOAT` coercion in `STMT_UPDATE` and `try_fast_pk_update()`.
 - **`SUM`/`AVG` PG Wire OID for `FLOAT64` columns:** Both ungrouped and `GROUP BY` `SUM`/`AVG` now report `OID_FLOAT8` (`701`) instead of `OID_INT8` (`20`), preventing driver parse crashes.
 - **Fast-path `FLOAT64` support:** Added `fp_read_float()` so single/multi-row batch `INSERT` and O(log N) PK `UPDATE` execute on the zero-alloc fast path for `FLOAT` columns.

@@ -1635,6 +1635,25 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
                 }
                 let cerr, cok = check_constraints(db, ti, new_row.values[0..new_row.val_count], keys[i]);
                 if !cok { return err_msg(cerr); }
+                let scol_up = db.cat.tables[ti].sec_idx_col;
+                if db.cat.tables[ti].sec_idx_unique && db.cat.tables[ti].sec_idx_root_page != 0 && scol_up >= 0 && scol_up < new_row.val_count && new_row.values[scol_up].kind == sql_ast::VAL_INT {
+                    let urp, urs, ufound = btree::search(db.bp, db.dm, db.cat.tables[ti].sec_idx_root_page, new_row.values[scol_up].int_val);
+                    if ufound {
+                        let uf, ufok = buffer::fetch_page(db.bp, db.dm, urp);
+                        var dup_u = false;
+                        if ufok {
+                            let uraw, urok = page::get_tuple(buffer::frame_slice(db.bp, uf), urs as i64);
+                            if urok {
+                                let urow, udok = decode_tuple(uraw, db.cat.tables[ti]);
+                                if udok && urow.row_id != keys[i] && urow.values[scol_up].kind == sql_ast::VAL_INT && urow.values[scol_up].int_val == new_row.values[scol_up].int_val {
+                                    dup_u = true;
+                                }
+                            }
+                            buffer::unpin_page(db.bp, uf, false);
+                        }
+                        if dup_u { return err_msg("UNIQUE INDEX constraint violation"); }
+                    }
+                }
                 upd_keys.push(keys[i]);
                 upd_old_pages.push(pages[i]);
                 upd_old_slots.push(slots[i]);
@@ -2402,6 +2421,9 @@ fn try_fast_pk_update(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     if (sflags & (catalog::FLAG_PRIMARY_KEY | catalog::FLAG_UNIQUE)) != 0 {
         return err_msg(""), false; // let full validator handle PK/UNIQUE checks
     }
+    if db.cat.tables[ti].sec_idx_unique && db.cat.tables[ti].sec_idx_root_page != 0 && db.cat.tables[ti].sec_idx_col == sci {
+        return err_msg(""), false; // let full validator enforce UNIQUE INDEX checks
+    }
     fp_skip_ws(sql, pos);
     if pos >= sql.len || sql[pos] != '=' { return err_msg(""), false; }
     pos = pos + 1;
@@ -3024,6 +3046,10 @@ fn try_exec_index_ddl(db: Database&, sql: const u8[:]) -> QueryResult, bool {
         fp_skip_ws(sql, pos);
         if pos >= sql.len || sql[pos] != ')' { return err_msg("expected ')' after indexed column"), true; }
         pos = pos + 1;
+        fp_skip_ws(sql, pos);
+        if pos < sql.len && sql[pos] == ';' { pos = pos + 1; }
+        fp_skip_ws(sql, pos);
+        if pos != sql.len { return err_msg("unexpected trailing tokens after CREATE INDEX"), true; }
 
         if db.cat.tables[ti].sec_idx_root_page != 0 {
             if if_ne && catalog::str_eq(db.cat.tables[ti].sec_idx_name[0..db.cat.tables[ti].sec_idx_name_len], idx_name) {

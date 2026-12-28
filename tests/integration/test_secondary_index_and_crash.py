@@ -44,10 +44,12 @@ def main():
             assert "users_pkey" in idx_out and "idx_emp" in idx_out and "unique btree (300-way)" in idx_out
             ok("CREATE UNIQUE INDEX + SHOW INDEXES lists primary & secondary B+Tree")
 
-            # Duplicate emp_code rejected on future INSERT!
+            # Duplicate emp_code rejected on future INSERT AND UPDATE!
             dup = q("INSERT INTO users VALUES (99, 'Dup', 1002);")
             assert dup.returncode != 0 and "UNIQUE INDEX" in dup.stderr, dup.stderr
-            ok("UNIQUE INDEX rejects duplicate secondary key on future INSERT")
+            dup_u = q("UPDATE users SET emp_code = 1001 WHERE id = 2;")
+            assert dup_u.returncode != 0 and "UNIQUE INDEX" in dup_u.stderr, dup_u.stderr
+            ok("UNIQUE INDEX rejects duplicate secondary key on INSERT and UPDATE")
 
             # O(log N) lookup, UPDATE, INSERT, VACUUM rebuild, TX guard
             assert q("SELECT name FROM users WHERE emp_code = 1002;").stdout.strip() == "Sari"
