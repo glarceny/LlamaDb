@@ -32,23 +32,33 @@ struct WalManager {
     records_written: u64,
     truncated_bytes: i64,
     uncommitted_txs: u64,
+    max_tx_id: u64,
+    uncommitted_tx_ids: u64[64],
+    uncommitted_count: i64,
     buf: u8[16384],
     buf_len: i64,
     is_open: bool,
 }
 
-fn open(path: const u8[:]) -> WalManager, bool {
-    var wm = WalManager {
+fn empty_wal() -> WalManager {
+    return WalManager {
         fd: -1,
         next_lsn: 1,
         write_offset: 0,
         records_written: 0,
         truncated_bytes: 0,
         uncommitted_txs: 0,
+        max_tx_id: 0,
+        uncommitted_tx_ids: [0; 64],
+        uncommitted_count: 0,
         buf: [0; 16384],
         buf_len: 0,
         is_open: false,
     };
+}
+
+fn open(path: const u8[:]) -> WalManager, bool {
+    var wm = empty_wal();
     let fd = pal_io::file_open(path, 1);
     if fd < 0 { return wm, false; }
     let sz = pal_io::file_size(fd);
@@ -91,6 +101,7 @@ fn open(path: const u8[:]) -> WalManager, bool {
             let calc_crc = crc32c::compute(rec_buf[0..rec_buf.len]);
             if stored_crc != calc_crc { break; }
             if rec_tx != 0 {
+                if rec_tx > wm.max_tx_id { wm.max_tx_id = rec_tx; }
                 if rec_type == REC_BEGIN { begun.push(rec_tx); }
                 else if rec_type == REC_COMMIT || rec_type == REC_ABORT { finished.push(rec_tx); }
             }
@@ -106,13 +117,19 @@ fn open(path: const u8[:]) -> WalManager, bool {
             pal_io::file_truncate(fd, pos);
             pal_io::file_sync(fd);
         }
-        // Count transactions that started without COMMIT/ABORT.
+        // Record transactions that started without COMMIT/ABORT for crash-recovery undo.
         for b in begun.len {
             var done = false;
             for f in finished.len {
                 if finished[f] == begun[b] { done = true; break; }
             }
-            if !done { wm.uncommitted_txs = wm.uncommitted_txs + 1; }
+            if !done {
+                wm.uncommitted_txs = wm.uncommitted_txs + 1;
+                if wm.uncommitted_count < 64 {
+                    wm.uncommitted_tx_ids[wm.uncommitted_count] = begun[b];
+                    wm.uncommitted_count = wm.uncommitted_count + 1;
+                }
+            }
         }
         wm.write_offset = pos;
     }

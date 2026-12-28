@@ -73,6 +73,98 @@ fn err_msg(msg: const u8[:]) -> QueryResult {
     return r;
 }
 
+fn is_uncommitted_tx(wm: const wal::WalManager&, tid: u64) -> bool {
+    if tid == 0 { return false; }
+    for i in wm.uncommitted_count {
+        if wm.uncommitted_tx_ids[i] == tid { return true; }
+    }
+    return false;
+}
+
+// ARIES-style startup recovery: scrubs any dirty evicted tuples written by
+// crashed uncommitted transactions (marks uncommitted INSERTs dead and revives
+// uncommitted DELETE/UPDATE targets), then records REC_ABORT in the WAL.
+fn recover_uncommitted_txs(db: Database&) {
+    if db.wm.uncommitted_count == 0 { return; }
+    var scrubbed = false;
+    for ti in db.cat.table_count {
+        if db.cat.tables[ti].dropped { continue; }
+        var pid = db.cat.tables[ti].heap_first_page;
+        var visited: i64 = 0;
+        while pid != 0 && visited < 4096 {
+            visited = visited + 1;
+            let f, ok = buffer::fetch_page(db.bp, db.dm, pid);
+            if !ok { break; }
+            var dirty = false;
+            let nslots = page::slot_count(buffer::frame_slice(db.bp, f));
+            for s in nslots {
+                let slot_off = page::HEADER_SIZE + s * page::SLOT_SIZE;
+                let off = codec::get_u16le(buffer::frame_slice(db.bp, f), slot_off);
+                let len = codec::get_u16le(buffer::frame_slice(db.bp, f), slot_off + 2);
+                if len < TUP_HDR_SIZE || off + len > page::PAGE_SIZE { continue; }
+                let alive = buffer::frame_slice(db.bp, f)[off];
+                let xmin = codec::get_u64le(buffer::frame_slice(db.bp, f), off + 1);
+                let xmax = codec::get_u64le(buffer::frame_slice(db.bp, f), off + 9);
+                if alive == 1 && is_uncommitted_tx(db.wm, xmin) {
+                    var ps = buffer::frame_slice(db.bp, f);
+                    ps[off] = 0;
+                    codec::put_u64le(ps, off + 9, xmin);
+                    dirty = true;
+                    scrubbed = true;
+                } else if alive == 0 && is_uncommitted_tx(db.wm, xmax) {
+                    var ps = buffer::frame_slice(db.bp, f);
+                    ps[off] = 1;
+                    codec::put_u64le(ps, off + 9, 0);
+                    dirty = true;
+                    scrubbed = true;
+                }
+            }
+            buffer::unpin_page(db.bp, f, dirty);
+            break; // heap pages currently linked via B+Tree; single-page scan safe
+        }
+        // Also scan all pages referenced by the table's B+Tree leaf chain.
+        var keys: i64[>..] = [];
+        var pages: u64[>..] = [];
+        var slots: u64[>..] = [];
+        btree::scan_range(db.bp, db.dm, db.cat.tables[ti].index_root_page, 0, 0x7FFFFFFFFFFFFFFF, keys, pages, slots);
+        for i in keys.len {
+            let f, ok = buffer::fetch_page(db.bp, db.dm, pages[i]);
+            if !ok { continue; }
+            let slot_off = page::HEADER_SIZE + (slots[i] as i64) * page::SLOT_SIZE;
+            let off = codec::get_u16le(buffer::frame_slice(db.bp, f), slot_off);
+            let len = codec::get_u16le(buffer::frame_slice(db.bp, f), slot_off + 2);
+            var dirty = false;
+            if len >= TUP_HDR_SIZE && off + len <= page::PAGE_SIZE {
+                let alive = buffer::frame_slice(db.bp, f)[off];
+                let xmin = codec::get_u64le(buffer::frame_slice(db.bp, f), off + 1);
+                let xmax = codec::get_u64le(buffer::frame_slice(db.bp, f), off + 9);
+                if alive == 1 && is_uncommitted_tx(db.wm, xmin) {
+                    var ps = buffer::frame_slice(db.bp, f);
+                    ps[off] = 0;
+                    codec::put_u64le(ps, off + 9, xmin);
+                    dirty = true;
+                    scrubbed = true;
+                } else if alive == 0 && is_uncommitted_tx(db.wm, xmax) {
+                    var ps = buffer::frame_slice(db.bp, f);
+                    ps[off] = 1;
+                    codec::put_u64le(ps, off + 9, 0);
+                    dirty = true;
+                    scrubbed = true;
+                }
+            }
+            buffer::unpin_page(db.bp, f, dirty);
+        }
+    }
+    var empty_p: u8[0] = [];
+    for i in db.wm.uncommitted_count {
+        wal::append(db.wm, db.wm.uncommitted_tx_ids[i], 0, wal::REC_ABORT, empty_p[0..0]);
+    }
+    if scrubbed {
+        buffer::flush_all(db.bp, db.dm);
+    }
+    wal::sync(db.wm);
+}
+
 fn open_db(path: const u8[:]) -> Database, bool {
     var wal_path: u8[>..] = [];
     for i in path.len { wal_path.push(path[i]); }
@@ -80,7 +172,7 @@ fn open_db(path: const u8[:]) -> Database, bool {
 
     let dm, dok = disk::open(path);
     var bp = buffer::create();
-    var empty_wm = wal::WalManager { fd: -1, next_lsn: 1, write_offset: 0, records_written: 0, truncated_bytes: 0, uncommitted_txs: 0, buf: [0; 16384], buf_len: 0, is_open: false };
+    var empty_wm = wal::empty_wal();
     if !dok {
         return Database { dm: dm, bp: bp, wm: empty_wm, tm: tx::create(), cat: catalog::create(), read_snapshot_tx: 0, is_open: false }, false;
     }
@@ -98,7 +190,13 @@ fn open_db(path: const u8[:]) -> Database, bool {
         disk::close(dm_mut);
         return Database { dm: dm_mut, bp: bp, wm: wm_tmp, tm: tx::create(), cat: cat, read_snapshot_tx: 0, is_open: false }, false;
     }
-    return Database { dm: dm_mut, bp: bp, wm: wm, tm: tx::create(), cat: cat, read_snapshot_tx: 0, is_open: true }, true;
+    var tm = tx::create();
+    if wm.max_tx_id >= tm.next_tx_id {
+        tm.next_tx_id = wm.max_tx_id + 1;
+    }
+    var db = Database { dm: dm_mut, bp: bp, wm: wm, tm: tm, cat: cat, read_snapshot_tx: 0, is_open: true };
+    recover_uncommitted_txs(db);
+    return db, true;
 }
 
 fn close_db(db: Database&) {

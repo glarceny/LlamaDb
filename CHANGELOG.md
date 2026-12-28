@@ -2,6 +2,12 @@
 
 All notable changes to **LlamaDB** are documented in this file.
 
+## [Unreleased] (on top of v0.1.3.0)
+### Fixed
+- **Crash-recovery TxID monotonicity & uncommitted dirty-page scrub:**
+  - `wal::open()` now tracks `max_tx_id` and records up to 64 crashed uncommitted `tx_id`s (`REC_BEGIN` without `REC_COMMIT`/`REC_ABORT`).
+  - `executor::open_db()` advances `tm.next_tx_id = wm.max_tx_id + 1` (preventing post-restart `tx_id` reuse/collision) and runs `recover_uncommitted_txs()` to mark uncommitted `INSERT`s dead, revive uncommitted `DELETE`/`UPDATE` targets, and append `REC_ABORT` records to `.wal`.
+
 ## [0.1.3.0] — 2026-12-28
 ### Added
 - **Persistent Multi-User RBAC (`CREATE/ALTER/DROP ROLE`, `GRANT/REVOKE`, `"ROL1"` catalog):**
