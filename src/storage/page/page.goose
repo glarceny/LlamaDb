@@ -77,9 +77,9 @@ fn verify_checksum(buf: const u8[:]) -> bool {
     return stored == expected;
 }
 
-// Inserts a tuple into the slotted page.
-// Returns (slot_index, true) on success, or (-1, false) if insufficient space.
-fn insert_tuple(buf: u8[:], tuple: const u8[:]) -> i64, bool {
+// Inserts a tuple without recomputing the 8 KB CRC32C checksum.
+// Callers rely on buffer::flush_frame() to seal the checksum before disk write.
+fn insert_tuple_raw(buf: u8[:], tuple: const u8[:]) -> i64, bool {
     let needed = SLOT_SIZE + tuple.len;
     if tuple.len < 0 || free_space(buf) < needed {
         return -1, false;
@@ -95,6 +95,14 @@ fn insert_tuple(buf: u8[:], tuple: const u8[:]) -> i64, bool {
     codec::put_u16le(buf, OFF_LOWER, (slot_off + SLOT_SIZE) as u16);
     codec::put_u16le(buf, OFF_UPPER, new_upper as u16);
     codec::put_u16le(buf, OFF_SLOT_COUNT, (idx + 1) as u16);
+    return idx, true;
+}
+
+// Inserts a tuple into the slotted page and seals the page checksum.
+// Returns (slot_index, true) on success, or (-1, false) if insufficient space.
+fn insert_tuple(buf: u8[:], tuple: const u8[:]) -> i64, bool {
+    let idx, ok = insert_tuple_raw(buf, tuple);
+    if !ok { return -1, false; }
     seal_checksum(buf);
     return idx, true;
 }

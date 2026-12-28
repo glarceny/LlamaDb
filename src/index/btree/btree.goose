@@ -26,9 +26,9 @@ let OFF_ENTRIES: i64 = 48;
 let LEAF_ENTRY_SIZE: i64 = 24;
 let INT_ENTRY_SIZE: i64 = 16;
 
-// Balanced fanout: fits comfortably inside 8 KB pages and exercises multi-level
-// splits realistically in tests and workloads.
-let MAX_KEYS: i64 = 64;
+// High fanout sized for 8 KB pages: 48 + 301 * 24 = 7272 <= 8192 bytes.
+// Keeps 500 keys in 2 leaf pages (~16 KB) instead of ~16 pages (~128 KB).
+let MAX_KEYS: i64 = 300;
 
 fn get_count(buf: const u8[:]) -> i64 { codec::get_u16le(buf, OFF_KEY_COUNT) }
 fn set_count(buf: u8[:], n: i64) { codec::put_u16le(buf, OFF_KEY_COUNT, n as u16); }
@@ -196,7 +196,6 @@ recursive fn insert_recursive(
         }
         if pos < n && leaf_key(buffer::frame_slice(bp, f), pos) == key {
             set_leaf_entry(buffer::frame_slice(bp, f), pos, key, rpage, rslot);
-            page::seal_checksum(buffer::frame_slice(bp, f));
             buffer::unpin_page(bp, f, true);
             return sr, true;
         }
@@ -212,14 +211,13 @@ recursive fn insert_recursive(
             }
             set_leaf_entry(buffer::frame_slice(bp, f), pos, key, rpage, rslot);
             set_count(buffer::frame_slice(bp, f), n + 1);
-            page::seal_checksum(buffer::frame_slice(bp, f));
             buffer::unpin_page(bp, f, true);
             return sr, true;
         }
         // Leaf split: gather (n + 1) sorted entries in temporary stack arrays.
-        var tkeys: i64[65] = [0; 65];
-        var tpages: u64[65] = [0; 65];
-        var tslots: u64[65] = [0; 65];
+        var tkeys: i64[301] = [0; 301];
+        var tpages: u64[301] = [0; 301];
+        var tslots: u64[301] = [0; 301];
         var dst: i64 = 0;
         var inserted = false;
         for i in n {
@@ -252,7 +250,6 @@ recursive fn insert_recursive(
         }
         set_count(buffer::frame_slice(bp, f), mid);
         set_link(buffer::frame_slice(bp, f), new_pid);
-        page::seal_checksum(buffer::frame_slice(bp, f));
         // Right half goes to `nf`
         let rcnt = dst - mid;
         for i in rcnt {
@@ -260,7 +257,6 @@ recursive fn insert_recursive(
         }
         set_count(buffer::frame_slice(bp, nf), rcnt);
         set_link(buffer::frame_slice(bp, nf), old_next);
-        page::seal_checksum(buffer::frame_slice(bp, nf));
 
         sr.did_split = true;
         sr.sep_key = tkeys[mid];
@@ -296,14 +292,13 @@ recursive fn insert_recursive(
         }
         set_int_entry(buffer::frame_slice(bp, f2), pos, csr.sep_key, csr.new_page_id);
         set_count(buffer::frame_slice(bp, f2), n + 1);
-        page::seal_checksum(buffer::frame_slice(bp, f2));
         buffer::unpin_page(bp, f2, true);
         return sr, true;
     }
 
     // Internal node split.
-    var tkeys: i64[65] = [0; 65];
-    var tchildren: u64[65] = [0; 65];
+    var tkeys: i64[301] = [0; 301];
+    var tchildren: u64[301] = [0; 301];
     var dst: i64 = 0;
     var inserted = false;
     for i in n {
@@ -334,7 +329,6 @@ recursive fn insert_recursive(
         set_int_entry(buffer::frame_slice(bp, f2), i, tkeys[i], tchildren[i]);
     }
     set_count(buffer::frame_slice(bp, f2), mid);
-    page::seal_checksum(buffer::frame_slice(bp, f2));
 
     set_link(buffer::frame_slice(bp, nf), right_first_child);
     let rcnt = dst - mid - 1;
@@ -342,7 +336,6 @@ recursive fn insert_recursive(
         set_int_entry(buffer::frame_slice(bp, nf), i, tkeys[mid + 1 + i], tchildren[mid + 1 + i]);
     }
     set_count(buffer::frame_slice(bp, nf), rcnt);
-    page::seal_checksum(buffer::frame_slice(bp, nf));
 
     sr.did_split = true;
     sr.sep_key = promote_key;
@@ -368,7 +361,6 @@ fn insert(bp: buffer::BufferPool&, dm: disk::DiskManager&, root_pid: u64&, key: 
         set_link(buffer::frame_slice(bp, rf), root_pid);
         set_int_entry(buffer::frame_slice(bp, rf), 0, sr.sep_key, sr.new_page_id);
         set_count(buffer::frame_slice(bp, rf), 1);
-        page::seal_checksum(buffer::frame_slice(bp, rf));
         buffer::unpin_page(bp, rf, true);
         root_pid = new_root;
     }

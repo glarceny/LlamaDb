@@ -74,14 +74,20 @@ fn send_cmd_complete(cfd: i32, tag: const u8[:]) -> bool {
     return send_msg(cfd, 'C', p[0..p.len]);
 }
 
-fn send_error(cfd: i32, code: const u8[:], msg: const u8[:]) -> bool {
+fn append_error(out: u8[>..]&, code: const u8[:], msg: const u8[:]) {
     var p: u8[>..] = [];
     p.push('S'); push_cstr(p, "ERROR");
     p.push('V'); push_cstr(p, "ERROR");
     p.push('C'); push_cstr(p, code);
     p.push('M'); push_cstr(p, msg);
     p.push(0); // terminator
-    return send_msg(cfd, 'E', p[0..p.len]);
+    append_msg(out, 'E', p[0..p.len]);
+}
+
+fn send_error(cfd: i32, code: const u8[:], msg: const u8[:]) -> bool {
+    var out: u8[>..] = [];
+    append_error(out, code, msg);
+    return pal_net::tcp_write_all(cfd, out[0..out.len]) == out.len;
 }
 
 fn oid_for_col_type(ct: u8) -> u32, i32 {
@@ -90,15 +96,18 @@ fn oid_for_col_type(ct: u8) -> u32, i32 {
     return OID_TEXT, -1;
 }
 
-fn send_result(cfd: i32, res: const sql_exec::QueryResult&) -> bool {
+fn append_result(out: u8[>..]&, res: const sql_exec::QueryResult&) {
     if !res.ok {
-        return send_error(cfd, "42601", res.message[0..res.msg_len]);
+        append_error(out, "42601", res.message[0..res.msg_len]);
+        return;
     }
     if res.col_count == 0 {
-        return send_cmd_complete(cfd, res.message[0..res.msg_len]);
+        out.push('C');
+        push_u32be(out, (res.msg_len + 1 + 4) as u32);
+        for i in res.msg_len { out.push(res.message[i]); }
+        out.push(0);
+        return;
     }
-    // Coalesce RowDescription + all DataRows + CommandComplete into ONE send() syscall.
-    var out: u8[>..] = [];
 
     var rd: u8[>..] = [];
     push_u16be(rd, res.col_count as u16);
@@ -145,6 +154,11 @@ fn send_result(cfd: i32, res: const sql_exec::QueryResult&) -> bool {
     out.push('C');
     push_u32be(out, (tag.len + 4) as u32);
     for i in tag.len { out.push(tag[i]); }
+}
+
+fn send_result(cfd: i32, res: const sql_exec::QueryResult&) -> bool {
+    var out: u8[>..] = [];
+    append_result(out, res);
     return pal_net::tcp_write_all(cfd, out[0..out.len]) == out.len;
 }
 
@@ -599,6 +613,7 @@ fn handle_one_message(db: sql_exec::Database&, cs: ClientState&, tx_owner_fd: i3
         var qlen = body_len;
         while qlen > 0 && body[qlen - 1] == 0 { qlen = qlen - 1; }
         let query = body[0..qlen];
+        var out: u8[>..] = [];
         var start: i64 = 0;
         var in_quote = false;
         var in_comment = false;
@@ -630,14 +645,20 @@ fn handle_one_message(db: sql_exec::Database&, cs: ClientState&, tx_owner_fd: i3
                     let res = sql_exec::execute_sql(db, query[lo..hi]);
                     if !was_active && db.tm.active { tx_owner_fd = cfd; }
                     if was_active && !db.tm.active && tx_owner_fd == cfd { tx_owner_fd = -1; }
-                    if !send_result(cfd, res) { return false; }
+                    append_result(out, res);
                 }
                 start = i + 1;
             }
             i = i + 1;
         }
-        if !any_stmt { send_empty_query(cfd); }
-        return send_ready(cfd, db.tm.active);
+        if !any_stmt {
+            var empty_p: u8[0] = [];
+            append_msg(out, 'I', empty_p[0..0]);
+        }
+        var z_p: u8[1] = [if db.tm.active { 'T' } else { 'I' }];
+        append_msg(out, 'Z', z_p[0..1]);
+        // Single send() syscall for the entire query response + ReadyForQuery!
+        return pal_net::tcp_write_all(cfd, out[0..out.len]) == out.len;
     } else if tag == 'P' {
         let name_end = find_cstr_end(body, 0);
         let q_start = name_end + 1;

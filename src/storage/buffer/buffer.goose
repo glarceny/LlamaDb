@@ -47,6 +47,7 @@ fn flush_frame(bp: BufferPool&, dm: disk::DiskManager&, frame_idx: i64) -> bool 
         return true;
     }
     let start = frame_idx * page::PAGE_SIZE;
+    page::seal_checksum(bp.data[start..start + page::PAGE_SIZE]);
     if !disk::write_page(dm, bp.meta[frame_idx].page_id, bp.data[start..start + page::PAGE_SIZE]) {
         return false;
     }

@@ -380,7 +380,7 @@ fn insert_row_heap(db: Database&, tbl_idx: i64, tuple: const u8[:]) -> u64, u64,
     if last_pid != 0 {
         let f, ok = buffer::fetch_page(db.bp, db.dm, last_pid);
         if ok {
-            let slot, iok = page::insert_tuple(buffer::frame_slice(db.bp, f), tuple);
+            let slot, iok = page::insert_tuple_raw(buffer::frame_slice(db.bp, f), tuple);
             if iok {
                 buffer::unpin_page(db.bp, f, true);
                 return last_pid, slot as u64, true;
@@ -390,7 +390,7 @@ fn insert_row_heap(db: Database&, tbl_idx: i64, tuple: const u8[:]) -> u64, u64,
     }
     let nf, new_pid, nok = buffer::new_page(db.bp, db.dm, page::TYPE_HEAP);
     if !nok { return 0, 0, false; }
-    let slot, iok = page::insert_tuple(buffer::frame_slice(db.bp, nf), tuple);
+    let slot, iok = page::insert_tuple_raw(buffer::frame_slice(db.bp, nf), tuple);
     buffer::unpin_page(db.bp, nf, iok);
     if !iok { return 0, 0, false; }
     if db.cat.tables[tbl_idx].heap_first_page == 0 {
@@ -413,7 +413,6 @@ fn set_tuple_alive(db: Database&, rpage: u64, rslot: u64, alive: u8, xmax: u64) 
     var ps = buffer::frame_slice(db.bp, f);
     ps[off] = alive;
     codec::put_u64le(ps, off + 9, xmax);
-    page::seal_checksum(ps);
     buffer::unpin_page(db.bp, f, true);
     return true;
 }

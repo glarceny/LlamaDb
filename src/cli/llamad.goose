@@ -1,7 +1,7 @@
 // LlamaDB Server Daemon — llamad (PostgreSQL Wire Protocol v3 over TCP)
 //
 // Usage:
-//   llamad <db_path> [port] [--bind-all]
+//   llamad <db_path> [port] [--bind-all] [--unix <socket_path>] [--password <secret>]
 import std;
 import os;
 import llamadb from "../..";
@@ -37,13 +37,14 @@ fn parse_port(s: const u8[:]) -> i32, bool {
 fn main() {
     let argv = args();
     if argv.len < 2 {
-        print("LlamaDB v0.1.0.0 — llamad TCP server (PostgreSQL Wire Protocol v3)");
-        print("Usage: llamad <db_path> [port] [--bind-all] [--password <secret>]");
+        print("LlamaDB v0.1.0.0 — llamad server (PostgreSQL Wire Protocol v3, TCP or Unix socket)");
+        print("Usage: llamad <db_path> [port] [--bind-all] [--unix <socket_path>] [--password <secret>]");
         return;
     }
     let db_path = argv[1];
     var port: i32 = 5432;
     var bind_all: i32 = 0;
+    var unix_path: u8[>..] = [];
     var password: u8[>..] = [];
     // Prefer LLAMADB_PASSWORD env var so secrets never appear in `ps aux`.
     env("LLAMADB_PASSWORD", password);
@@ -51,6 +52,10 @@ fn main() {
     while ai < argv.len {
         if catalog::str_eq(argv[ai], "--bind-all") {
             bind_all = 1;
+        } else if catalog::str_eq(argv[ai], "--unix") && ai + 1 < argv.len {
+            ai = ai + 1;
+            unix_path.clear();
+            unix_path.append(argv[ai]);
         } else if catalog::str_eq(argv[ai], "--password") && ai + 1 < argv.len {
             ai = ai + 1;
             password.clear();
@@ -67,15 +72,25 @@ fn main() {
     var db, ok = sql_exec::open_db(db_path);
     if !ok { abort("failed to open LlamaDB database file"); }
 
-    let lfd = pal_net::tcp_listen(port, bind_all);
+    let use_unix = unix_path.len > 0;
+    let lfd = if use_unix {
+        pal_net::unix_listen(unix_path[0..unix_path.len])
+    } else {
+        pal_net::tcp_listen(port, bind_all)
+    };
     if lfd < 0 {
         sql_exec::close_db(db);
+        if use_unix { abort("failed to bind Unix domain socket"); }
         abort("failed to bind TCP listening socket");
     }
 
-    let host = if bind_all != 0 { "0.0.0.0" } else { "127.0.0.1" };
     let auth_mode = if password.len > 0 { "scram-sha-256" } else { "trust" };
-    print("LlamaDB v0.1.0.0 server listening on ", host, ":", port, " (PG Wire v3, auth=", auth_mode, ", multi-client poll)");
+    if use_unix {
+        print("LlamaDB v0.1.0.0 server listening on unix:", unix_path, " (PG Wire v3, auth=", auth_mode, ", multi-client poll)");
+    } else {
+        let host = if bind_all != 0 { "0.0.0.0" } else { "127.0.0.1" };
+        print("LlamaDB v0.1.0.0 server listening on ", host, ":", port, " (PG Wire v3, auth=", auth_mode, ", multi-client poll)");
+    }
     print("Database file: ", db_path);
     if db.wm.truncated_bytes > 0 {
         print("WAL recovery: trimmed ", db.wm.truncated_bytes, " torn/corrupt trailing byte(s)");
