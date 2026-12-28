@@ -2,6 +2,7 @@
 namespace pal_net;
 
 extern fn tcp_listen(port: i32, bind_all: i32) -> i32 = "pal_tcp_listen";
+extern fn unix_listen(path: const u8[:]) -> i32 = "pal_unix_listen";
 extern fn tcp_accept(listen_fd: i32) -> i32 = "pal_tcp_accept";
 extern fn tcp_read(fd: i32, buf: u8[:]) -> i64 = "pal_tcp_read";
 extern fn tcp_read_exact(fd: i32, buf: u8[:]) -> i64 = "pal_tcp_read_exact";

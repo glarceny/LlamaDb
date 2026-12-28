@@ -31,11 +31,15 @@ fn push_cstr(buf: u8[>..]&, s: const u8[:]) {
     buf.push(0);
 }
 
+fn append_msg(out: u8[>..]&, tag: u8, payload: const u8[:]) {
+    out.push(tag);
+    push_u32be(out, (payload.len + 4) as u32);
+    for i in payload.len { out.push(payload[i]); }
+}
+
 fn send_msg(cfd: i32, tag: u8, payload: const u8[:]) -> bool {
     var pkt: u8[>..] = [];
-    pkt.push(tag);
-    push_u32be(pkt, (payload.len + 4) as u32);
-    for i in payload.len { pkt.push(payload[i]); }
+    append_msg(pkt, tag, payload);
     return pal_net::tcp_write_all(cfd, pkt[0..pkt.len]) == pkt.len;
 }
 
@@ -93,30 +97,32 @@ fn send_result(cfd: i32, res: const sql_exec::QueryResult&) -> bool {
     if res.col_count == 0 {
         return send_cmd_complete(cfd, res.message[0..res.msg_len]);
     }
-    // RowDescription ('T')
+    // Coalesce RowDescription + all DataRows + CommandComplete into ONE send() syscall.
+    var out: u8[>..] = [];
+
     var rd: u8[>..] = [];
     push_u16be(rd, res.col_count as u16);
     for c in res.col_count {
         push_cstr(rd, res.col_names[c].data[0..res.col_names[c].len]);
-        push_u32be(rd, 0);    // table OID
-        push_u16be(rd, 0);    // column attr number
+        push_u32be(rd, 0);
+        push_u16be(rd, 0);
         let oid, typlen = oid_for_col_type(res.col_types[c]);
         push_u32be(rd, oid);
         push_u16be(rd, typlen as! u16);
-        push_u32be(rd, 0xFFFFFFFF); // type modifier (-1)
-        push_u16be(rd, 0);          // format code: text
+        push_u32be(rd, 0xFFFFFFFF);
+        push_u16be(rd, 0);
     }
-    if !send_msg(cfd, 'T', rd[0..rd.len]) { return false; }
+    append_msg(out, 'T', rd[0..rd.len]);
 
-    // DataRow ('D')
     var txt: u8[>..] = [];
+    var dr: u8[>..] = [];
     for r in res.rows.len {
-        var dr: u8[>..] = [];
+        dr.clear();
         push_u16be(dr, res.col_count as u16);
         for c in res.col_count {
             let v = res.rows[r].values[c];
             if v.kind == sql_ast::VAL_NULL {
-                push_u32be(dr, 0xFFFFFFFF); // SQL NULL (-1)
+                push_u32be(dr, 0xFFFFFFFF);
             } else {
                 txt.clear();
                 if v.kind == sql_ast::VAL_INT {
@@ -130,12 +136,16 @@ fn send_result(cfd: i32, res: const sql_exec::QueryResult&) -> bool {
                 for k in txt.len { dr.push(txt[k]); }
             }
         }
-        if !send_msg(cfd, 'D', dr[0..dr.len]) { return false; }
+        append_msg(out, 'D', dr[0..dr.len]);
     }
 
     var tag: u8[>..] = [];
     format(tag, "SELECT ", res.rows.len);
-    return send_cmd_complete(cfd, tag);
+    push_cstr(tag, ""); // trailing NUL
+    out.push('C');
+    push_u32be(out, (tag.len + 4) as u32);
+    for i in tag.len { out.push(tag[i]); }
+    return pal_net::tcp_write_all(cfd, out[0..out.len]) == out.len;
 }
 
 fn send_auth_md5_request(cfd: i32, salt: const u8[:]) -> bool {

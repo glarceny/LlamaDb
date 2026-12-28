@@ -17,7 +17,31 @@
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/un.h>
 #include <unistd.h>
+
+/* Opens a Unix Domain Socket listener (bypasses TCP/IP stack for local clients). */
+static int32_t pal_unix_listen(sl_u8 path) {
+    if (path.len <= 0 || path.len >= (int64_t)sizeof(((struct sockaddr_un *)0)->sun_path)) {
+        return -1;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path.data, (size_t)path.len);
+    unlink(addr.sun_path);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (listen(fd, 32) != 0) {
+        close(fd);
+        return -1;
+    }
+    return (int32_t)fd;
+}
 
 /* Cryptographically secure random bytes (CSPRNG) for auth salts. */
 static int32_t pal_random_bytes(sl_u8 out) {
