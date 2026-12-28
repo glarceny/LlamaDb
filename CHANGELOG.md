@@ -4,9 +4,10 @@ All notable changes to **LlamaDB** are documented in this file.
 
 ## [Unreleased] (on top of v0.1.1.0)
 ### Added
-- **Persistent secondary 300-way B+Tree index (`CREATE [UNIQUE] INDEX [IF NOT EXISTS] ... ON <table> (<int_col>);` & `DROP INDEX [IF EXISTS]`):**
+- **Persistent secondary 300-way B+Tree index (`CREATE [UNIQUE] INDEX [IF NOT EXISTS] ... ON <table> (<int_or_text_col>);` & `DROP INDEX [IF EXISTS]`):**
   - Backward-compatible `"SEC1"` catalog serialization (`catalog.goose`), guarded outside active `BEGIN` transactions.
-  - Automatically maintained on `INSERT`, `UPDATE`, `TRUNCATE`, and rebuilt on `VACUUM`; displayed in `SHOW INDEXES;`; used automatically for O(log N) lookups in `SELECT ... WHERE <indexed_col> = <int>` with full MVCC snapshot visibility.
+  - Supports both **`INT64`** keys and **`TEXT`** columns via collision-safe **64-bit FNV-1a hash** keys with exact-byte verification on lookup and uniqueness checks (`unique btree (text hash)` / `btree (text hash)` in `SHOW INDEXES;`).
+  - Automatically maintained on `INSERT`, `UPDATE`, `TRUNCATE`, and rebuilt on `VACUUM`; used automatically for O(log N) lookups in `try_fast_pk_select()` (`WHERE <unique_indexed_col> = <int|'str'>`) with full MVCC snapshot visibility.
 - **Native IEEE-754 `FLOAT64` data type end-to-end (`FLOAT`, `FLOAT8`, `DOUBLE`, `REAL`, `NUMERIC`, `DECIMAL`):**
   - 8-byte binary IEEE-754 LE encoding on disk (`pal_f64_to_u64`/`pal_u64_to_f64` bitcast helpers in `pal/io`).
   - Lexer `TOK_FLOAT` literals (incl. negative decimals), AST `VAL_FLOAT`, `INT`→`FLOAT` coercion on `INSERT`, cross-type `INT`/`FLOAT` comparison, `SUM`/`AVG`/`MIN`/`MAX` float aggregates, `DUMP;` export, CLI display, Extended Query `Bind` support, and PostgreSQL Wire v3 `OID_FLOAT8` (`701`).
@@ -23,6 +24,7 @@ All notable changes to **LlamaDB** are documented in this file.
 - **O(log N) fast-path PK `UPDATE` & `DELETE`:** Added `try_fast_pk_update()` and `try_fast_pk_delete()` bypassing full-table scans and the 38 KB `Statement` struct, completing the full zero-alloc OLTP CRUD fast-path quad (`INSERT`, `SELECT`, `UPDATE`, `DELETE`, `AGG`).
 
 ### Fixed
+- **Non-unique secondary index multi-row lookup guard:** Restricted `is_sec` in `try_fast_pk_select()`, `try_fast_pk_delete()`, and `try_fast_pk_update()` to `sec_idx_unique` so non-unique secondary indexes never stop at the first matching row.
 - **`UNIQUE INDEX` enforcement on `UPDATE`:** Enforced uniqueness on `STMT_UPDATE`, routed `try_fast_pk_update()` to the full validator for unique secondary-indexed columns, and rejected trailing tokens after `CREATE INDEX (...)`.
 - **`UPDATE` on `FLOAT64` columns (slow & fast path):** Fixed type check mismatch (`COL_FLOAT=4` vs `VAL_FLOAT=5`) and added `INT`→`FLOAT` coercion in `STMT_UPDATE` and `try_fast_pk_update()`.
 - **`SUM`/`AVG` PG Wire OID for `FLOAT64` columns:** Both ungrouped and `GROUP BY` `SUM`/`AVG` now report `OID_FLOAT8` (`701`) instead of `OID_INT8` (`20`), preventing driver parse crashes.

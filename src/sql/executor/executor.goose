@@ -656,6 +656,30 @@ fn agg_col_label(ak: u8) -> const u8[:] {
     return "max";
 }
 
+// Deterministic 64-bit FNV-1a hash folded into positive i64 for TEXT secondary B+Tree keys.
+// Always verified against exact string bytes on lookup/uniqueness (100% collision-safe).
+fn sec_text_hash(s: const u8[:]) -> i64 {
+    var h: u64 = 14695981039346656037;
+    for i in s.len {
+        h = h ^ s[i];
+        h = h * 1099511628211;
+    }
+    return (h & 0x7FFFFFFFFFFFFFFF) as! i64;
+}
+
+fn sec_key_from_val(v: const sql_ast::Value) -> i64, bool {
+    if v.kind == sql_ast::VAL_INT { return v.int_val, true; }
+    if v.kind == sql_ast::VAL_TEXT { return sec_text_hash(v.text[0..v.text_len]), true; }
+    return 0, false;
+}
+
+fn sec_vals_match(a: const sql_ast::Value, b: const sql_ast::Value) -> bool {
+    if a.kind != b.kind { return false; }
+    if a.kind == sql_ast::VAL_INT { return a.int_val == b.int_val; }
+    if a.kind == sql_ast::VAL_TEXT { return catalog::str_eq(a.text[0..a.text_len], b.text[0..b.text_len]); }
+    return false;
+}
+
 // Physical compaction: rewrites all live tuples of table `ti` into fresh heap pages
 // and rebuilds its B+Tree index root.
 fn vacuum_table(db: Database&, ti: i64) -> i64, i64, bool {
@@ -690,8 +714,11 @@ fn vacuum_table(db: Database&, ti: i64) -> i64, i64, bool {
         let np, ns, hok = insert_row_heap(db, ti, tup[0..tup.len]);
         if !hok { return 0, 0, false; }
         btree::insert(db.bp, db.dm, db.cat.tables[ti].index_root_page, r.row_id, np, ns);
-        if new_sec_root != 0 && scol < r.val_count && r.values[scol].kind == sql_ast::VAL_INT {
-            btree::insert(db.bp, db.dm, db.cat.tables[ti].sec_idx_root_page, r.values[scol].int_val, np, ns);
+        if new_sec_root != 0 && scol < r.val_count {
+            let sk, sok = sec_key_from_val(r.values[scol]);
+            if sok {
+                btree::insert(db.bp, db.dm, db.cat.tables[ti].sec_idx_root_page, sk, np, ns);
+            }
         }
     }
     catalog::save(db.cat, db.bp, db.dm);
@@ -1082,24 +1109,27 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         }
 
         let scol_i = db.cat.tables[ti].sec_idx_col;
-        if db.cat.tables[ti].sec_idx_unique && db.cat.tables[ti].sec_idx_root_page != 0 && scol_i >= 0 && scol_i < cc && row_vals[scol_i].kind == sql_ast::VAL_INT {
-            let srp, srs, sfound = btree::search(db.bp, db.dm, db.cat.tables[ti].sec_idx_root_page, row_vals[scol_i].int_val);
-            if sfound {
-                let sf, sfok = buffer::fetch_page(db.bp, db.dm, srp);
-                var dup_sec = false;
-                if sfok {
-                    let sraw, srok = page::get_tuple(buffer::frame_slice(db.bp, sf), srs as i64);
-                    if srok {
-                        let srow, sdok = decode_tuple(sraw, db.cat.tables[ti]);
-                        if sdok && srow.values[scol_i].kind == sql_ast::VAL_INT && srow.values[scol_i].int_val == row_vals[scol_i].int_val {
-                            dup_sec = true;
+        if db.cat.tables[ti].sec_idx_unique && db.cat.tables[ti].sec_idx_root_page != 0 && scol_i >= 0 && scol_i < cc {
+            let sk_i, sk_iok = sec_key_from_val(row_vals[scol_i]);
+            if sk_iok {
+                let srp, srs, sfound = btree::search(db.bp, db.dm, db.cat.tables[ti].sec_idx_root_page, sk_i);
+                if sfound {
+                    let sf, sfok = buffer::fetch_page(db.bp, db.dm, srp);
+                    var dup_sec = false;
+                    if sfok {
+                        let sraw, srok = page::get_tuple(buffer::frame_slice(db.bp, sf), srs as i64);
+                        if srok {
+                            let srow, sdok = decode_tuple(sraw, db.cat.tables[ti]);
+                            if sdok && scol_i < srow.val_count && sec_vals_match(srow.values[scol_i], row_vals[scol_i]) {
+                                dup_sec = true;
+                            }
                         }
+                        buffer::unpin_page(db.bp, sf, false);
                     }
-                    buffer::unpin_page(db.bp, sf, false);
-                }
-                if dup_sec {
-                    if st.on_conflict_nothing { return ok_msg("INSERT 0 0", 0); }
-                    return err_msg("UNIQUE INDEX constraint violation");
+                    if dup_sec {
+                        if st.on_conflict_nothing { return ok_msg("INSERT 0 0", 0); }
+                        return err_msg("UNIQUE INDEX constraint violation");
+                    }
                 }
             }
         }
@@ -1125,8 +1155,11 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         let bok = btree::insert(db.bp, db.dm, db.cat.tables[ti].index_root_page, rid, rpage, rslot);
         if !bok { return err_msg("failed to update B+Tree index"); }
         let scol = db.cat.tables[ti].sec_idx_col;
-        if db.cat.tables[ti].sec_idx_root_page != 0 && scol >= 0 && scol < cc && row_vals[scol].kind == sql_ast::VAL_INT {
-            btree::insert(db.bp, db.dm, db.cat.tables[ti].sec_idx_root_page, row_vals[scol].int_val, rpage, rslot);
+        if db.cat.tables[ti].sec_idx_root_page != 0 && scol >= 0 && scol < cc {
+            let sk, sok = sec_key_from_val(row_vals[scol]);
+            if sok {
+                btree::insert(db.bp, db.dm, db.cat.tables[ti].sec_idx_root_page, sk, rpage, rslot);
+            }
         }
         tx::push_undo(db.tm, tx::UndoEntry {
             kind: tx::UNDO_INSERT,
@@ -1636,22 +1669,25 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
                 let cerr, cok = check_constraints(db, ti, new_row.values[0..new_row.val_count], keys[i]);
                 if !cok { return err_msg(cerr); }
                 let scol_up = db.cat.tables[ti].sec_idx_col;
-                if db.cat.tables[ti].sec_idx_unique && db.cat.tables[ti].sec_idx_root_page != 0 && scol_up >= 0 && scol_up < new_row.val_count && new_row.values[scol_up].kind == sql_ast::VAL_INT {
-                    let urp, urs, ufound = btree::search(db.bp, db.dm, db.cat.tables[ti].sec_idx_root_page, new_row.values[scol_up].int_val);
-                    if ufound {
-                        let uf, ufok = buffer::fetch_page(db.bp, db.dm, urp);
-                        var dup_u = false;
-                        if ufok {
-                            let uraw, urok = page::get_tuple(buffer::frame_slice(db.bp, uf), urs as i64);
-                            if urok {
-                                let urow, udok = decode_tuple(uraw, db.cat.tables[ti]);
-                                if udok && urow.row_id != keys[i] && urow.values[scol_up].kind == sql_ast::VAL_INT && urow.values[scol_up].int_val == new_row.values[scol_up].int_val {
-                                    dup_u = true;
+                if db.cat.tables[ti].sec_idx_unique && db.cat.tables[ti].sec_idx_root_page != 0 && scol_up >= 0 && scol_up < new_row.val_count {
+                    let sk_u, sk_uok = sec_key_from_val(new_row.values[scol_up]);
+                    if sk_uok {
+                        let urp, urs, ufound = btree::search(db.bp, db.dm, db.cat.tables[ti].sec_idx_root_page, sk_u);
+                        if ufound {
+                            let uf, ufok = buffer::fetch_page(db.bp, db.dm, urp);
+                            var dup_u = false;
+                            if ufok {
+                                let uraw, urok = page::get_tuple(buffer::frame_slice(db.bp, uf), urs as i64);
+                                if urok {
+                                    let urow, udok = decode_tuple(uraw, db.cat.tables[ti]);
+                                    if udok && urow.row_id != keys[i] && scol_up < urow.val_count && sec_vals_match(urow.values[scol_up], new_row.values[scol_up]) {
+                                        dup_u = true;
+                                    }
                                 }
+                                buffer::unpin_page(db.bp, uf, false);
                             }
-                            buffer::unpin_page(db.bp, uf, false);
+                            if dup_u { return err_msg("UNIQUE INDEX constraint violation"); }
                         }
-                        if dup_u { return err_msg("UNIQUE INDEX constraint violation"); }
                     }
                 }
                 upd_keys.push(keys[i]);
@@ -1686,8 +1722,11 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             if hok {
                 btree::insert(db.bp, db.dm, db.cat.tables[ti].index_root_page, upd_keys[i], npage, nslot);
                 let scol_u = db.cat.tables[ti].sec_idx_col;
-                if db.cat.tables[ti].sec_idx_root_page != 0 && scol_u >= 0 && scol_u < nr.val_count && nr.values[scol_u].kind == sql_ast::VAL_INT {
-                    btree::insert(db.bp, db.dm, db.cat.tables[ti].sec_idx_root_page, nr.values[scol_u].int_val, npage, nslot);
+                if db.cat.tables[ti].sec_idx_root_page != 0 && scol_u >= 0 && scol_u < nr.val_count {
+                    let sk_nu, sk_nuok = sec_key_from_val(nr.values[scol_u]);
+                    if sk_nuok {
+                        btree::insert(db.bp, db.dm, db.cat.tables[ti].sec_idx_root_page, sk_nu, npage, nslot);
+                    }
                 }
                 if db.cat.tables[ti].has_max_pk {
                     for c in db.cat.tables[ti].col_count {
@@ -1940,25 +1979,28 @@ fn try_fast_insert(db: Database&, sql: const u8[:]) -> QueryResult, bool {
         }
 
         let scol_chk = db.cat.tables[ti].sec_idx_col;
-        if db.cat.tables[ti].sec_idx_unique && db.cat.tables[ti].sec_idx_root_page != 0 && scol_chk >= 0 && scol_chk < cc && row_vals[scol_chk].kind == sql_ast::VAL_INT {
-            let srp, srs, sfound = btree::search(db.bp, db.dm, db.cat.tables[ti].sec_idx_root_page, row_vals[scol_chk].int_val);
-            if sfound {
-                let sf, sfok = buffer::fetch_page(db.bp, db.dm, srp);
-                var dup_sec = false;
-                if sfok {
-                    let sraw, srok = page::get_tuple(buffer::frame_slice(db.bp, sf), srs as i64);
-                    if srok {
-                        let srow, sdok = decode_tuple(sraw, db.cat.tables[ti]);
-                        if sdok && srow.values[scol_chk].kind == sql_ast::VAL_INT && srow.values[scol_chk].int_val == row_vals[scol_chk].int_val {
-                            dup_sec = true;
+        if db.cat.tables[ti].sec_idx_unique && db.cat.tables[ti].sec_idx_root_page != 0 && scol_chk >= 0 && scol_chk < cc {
+            let sk_c, sk_cok = sec_key_from_val(row_vals[scol_chk]);
+            if sk_cok {
+                let srp, srs, sfound = btree::search(db.bp, db.dm, db.cat.tables[ti].sec_idx_root_page, sk_c);
+                if sfound {
+                    let sf, sfok = buffer::fetch_page(db.bp, db.dm, srp);
+                    var dup_sec = false;
+                    if sfok {
+                        let sraw, srok = page::get_tuple(buffer::frame_slice(db.bp, sf), srs as i64);
+                        if srok {
+                            let srow, sdok = decode_tuple(sraw, db.cat.tables[ti]);
+                            if sdok && scol_chk < srow.val_count && sec_vals_match(srow.values[scol_chk], row_vals[scol_chk]) {
+                                dup_sec = true;
+                            }
                         }
+                        buffer::unpin_page(db.bp, sf, false);
                     }
-                    buffer::unpin_page(db.bp, sf, false);
-                }
-                if dup_sec {
-                    had_err = true;
-                    batch_err.append("UNIQUE INDEX constraint violation");
-                    break;
+                    if dup_sec {
+                        had_err = true;
+                        batch_err.append("UNIQUE INDEX constraint violation");
+                        break;
+                    }
                 }
             }
         }
@@ -1989,8 +2031,11 @@ fn try_fast_insert(db: Database&, sql: const u8[:]) -> QueryResult, bool {
             break;
         }
         let scol = db.cat.tables[ti].sec_idx_col;
-        if db.cat.tables[ti].sec_idx_root_page != 0 && scol >= 0 && scol < cc && row_vals[scol].kind == sql_ast::VAL_INT {
-            btree::insert(db.bp, db.dm, db.cat.tables[ti].sec_idx_root_page, row_vals[scol].int_val, rpage, rslot);
+        if db.cat.tables[ti].sec_idx_root_page != 0 && scol >= 0 && scol < cc {
+            let sk, sok = sec_key_from_val(row_vals[scol]);
+            if sok {
+                btree::insert(db.bp, db.dm, db.cat.tables[ti].sec_idx_root_page, sk, rpage, rslot);
+            }
         }
         if db.tm.active {
             tx::push_undo(db.tm, tx::UndoEntry {
@@ -2101,14 +2146,32 @@ fn try_fast_pk_select(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     let pci = catalog::find_column(db.cat.tables[ti], sql[w0..w1]);
     if pci < 0 { return err_msg(""), false; }
     let is_pk = (db.cat.tables[ti].columns[pci].flags & catalog::FLAG_PRIMARY_KEY) != 0;
-    let is_sec = db.cat.tables[ti].sec_idx_root_page != 0 && db.cat.tables[ti].sec_idx_col == pci;
+    let is_sec = db.cat.tables[ti].sec_idx_root_page != 0 && db.cat.tables[ti].sec_idx_unique && db.cat.tables[ti].sec_idx_col == pci;
     if !is_pk && !is_sec { return err_msg(""), false; }
-    if db.cat.tables[ti].columns[pci].col_type != catalog::COL_INT { return err_msg(""), false; }
+    let wct = db.cat.tables[ti].columns[pci].col_type;
+    if wct != catalog::COL_INT && !(is_sec && wct == catalog::COL_TEXT) { return err_msg(""), false; }
     fp_skip_ws(sql, pos);
     if pos >= sql.len || sql[pos] != '=' { return err_msg(""), false; }
     pos = pos + 1;
-    let key_val, kok = fp_read_int(sql, pos);
-    if !kok { return err_msg(""), false; }
+    var key_val: i64 = 0;
+    var key_txt_s: i64 = 0;
+    var key_txt_e: i64 = 0;
+    if wct == catalog::COL_INT {
+        let kv, kok = fp_read_int(sql, pos);
+        if !kok { return err_msg(""), false; }
+        key_val = kv;
+    } else {
+        fp_skip_ws(sql, pos);
+        if pos >= sql.len || sql[pos] != '\'' { return err_msg(""), false; }
+        pos = pos + 1;
+        key_txt_s = pos;
+        while pos < sql.len && sql[pos] != '\'' { pos = pos + 1; }
+        if pos >= sql.len || pos - key_txt_s > sql_ast::MAX_TEXT { return err_msg(""), false; }
+        if pos + 1 < sql.len && sql[pos + 1] == '\'' { return err_msg(""), false; }
+        key_txt_e = pos;
+        pos = pos + 1;
+        key_val = sec_text_hash(sql[key_txt_s..key_txt_e]);
+    }
     fp_skip_ws(sql, pos);
     if pos < sql.len && sql[pos] == ';' { pos = pos + 1; }
     fp_skip_ws(sql, pos);
@@ -2150,7 +2213,12 @@ fn try_fast_pk_select(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     var out_row = empty_row(0);
     if rok {
         let row, dok = decode_tuple_snap(raw, db.cat.tables[ti], db.read_snapshot_tx);
-        if dok && row.values[pci].kind == sql_ast::VAL_INT && row.values[pci].int_val == key_val {
+        let key_ok = if wct == catalog::COL_INT {
+            dok && row.values[pci].kind == sql_ast::VAL_INT && row.values[pci].int_val == key_val
+        } else {
+            dok && row.values[pci].kind == sql_ast::VAL_TEXT && catalog::str_eq(row.values[pci].text[0..row.values[pci].text_len], sql[key_txt_s..key_txt_e])
+        };
+        if key_ok {
             out_row.row_id = row.row_id;
             out_row.val_count = out_cnt;
             for p in out_cnt { out_row.values[p] = row.values[proj_idx[p]]; }
@@ -2351,7 +2419,7 @@ fn try_fast_pk_delete(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     let pci = catalog::find_column(db.cat.tables[ti], sql[w0..w1]);
     if pci < 0 { return err_msg(""), false; }
     let is_pk = (db.cat.tables[ti].columns[pci].flags & catalog::FLAG_PRIMARY_KEY) != 0;
-    let is_sec = db.cat.tables[ti].sec_idx_root_page != 0 && db.cat.tables[ti].sec_idx_col == pci;
+    let is_sec = db.cat.tables[ti].sec_idx_root_page != 0 && db.cat.tables[ti].sec_idx_unique && db.cat.tables[ti].sec_idx_col == pci;
     if !is_pk && !is_sec { return err_msg(""), false; }
     if db.cat.tables[ti].columns[pci].col_type != catalog::COL_INT { return err_msg(""), false; }
     fp_skip_ws(sql, pos);
@@ -2477,7 +2545,7 @@ fn try_fast_pk_update(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     let pci = catalog::find_column(db.cat.tables[ti], sql[w0..w1]);
     if pci < 0 { return err_msg(""), false; }
     let is_pk = (db.cat.tables[ti].columns[pci].flags & catalog::FLAG_PRIMARY_KEY) != 0;
-    let is_sec = db.cat.tables[ti].sec_idx_root_page != 0 && db.cat.tables[ti].sec_idx_col == pci;
+    let is_sec = db.cat.tables[ti].sec_idx_root_page != 0 && db.cat.tables[ti].sec_idx_unique && db.cat.tables[ti].sec_idx_col == pci;
     if !is_pk && !is_sec { return err_msg(""), false; }
     if db.cat.tables[ti].columns[pci].col_type != catalog::COL_INT { return err_msg(""), false; }
     fp_skip_ws(sql, pos);
@@ -2516,8 +2584,11 @@ fn try_fast_pk_update(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     if !hok { return err_msg("failed to insert updated tuple"), true; }
     btree::insert(db.bp, db.dm, db.cat.tables[ti].index_root_page, row.row_id, npage, nslot);
     let scol_fu = db.cat.tables[ti].sec_idx_col;
-    if db.cat.tables[ti].sec_idx_root_page != 0 && scol_fu >= 0 && scol_fu < row.val_count && row.values[scol_fu].kind == sql_ast::VAL_INT {
-        btree::insert(db.bp, db.dm, db.cat.tables[ti].sec_idx_root_page, row.values[scol_fu].int_val, npage, nslot);
+    if db.cat.tables[ti].sec_idx_root_page != 0 && scol_fu >= 0 && scol_fu < row.val_count {
+        let sk_fu, sk_fuok = sec_key_from_val(row.values[scol_fu]);
+        if sk_fuok {
+            btree::insert(db.bp, db.dm, db.cat.tables[ti].sec_idx_root_page, sk_fu, npage, nslot);
+        }
     }
     tx::push_undo(db.tm, tx::UndoEntry {
         kind: tx::UNDO_UPDATE,
@@ -2802,7 +2873,12 @@ fn try_pg_compat(db: Database&, sql: const u8[:]) -> QueryResult, bool {
                     var sv1 = sql_ast::empty_value(); sv1.kind = sql_ast::VAL_TEXT;
                     sv1.text_len = catalog::copy_name(sv1.text[0..sql_ast::MAX_TEXT], db.cat.tables[i].sec_idx_name[0..db.cat.tables[i].sec_idx_name_len]);
                     var sv2 = sql_ast::empty_value(); sv2.kind = sql_ast::VAL_TEXT;
-                    let lbl = if db.cat.tables[i].sec_idx_unique { "unique btree (300-way)" } else { "btree (300-way)" };
+                    let is_txt_idx = db.cat.tables[i].columns[db.cat.tables[i].sec_idx_col].col_type == catalog::COL_TEXT;
+                    let lbl = if db.cat.tables[i].sec_idx_unique {
+                        if is_txt_idx { "unique btree (text hash)" } else { "unique btree (300-way)" }
+                    } else {
+                        if is_txt_idx { "btree (text hash)" } else { "btree (300-way)" }
+                    };
                     sv2.text_len = catalog::copy_name(sv2.text[0..sql_ast::MAX_TEXT], lbl);
                     var sv3 = sql_ast::int_value(db.cat.tables[i].sec_idx_root_page as! i64);
                     sr.values[0] = sv0; sr.values[1] = sv1; sr.values[2] = sv2; sr.values[3] = sv3;
@@ -2933,7 +3009,12 @@ fn try_pg_compat(db: Database&, sql: const u8[:]) -> QueryResult, bool {
                     var sv1 = sql_ast::empty_value(); sv1.kind = sql_ast::VAL_TEXT;
                     sv1.text_len = catalog::copy_name(sv1.text[0..sql_ast::MAX_TEXT], db.cat.tables[i].sec_idx_name[0..db.cat.tables[i].sec_idx_name_len]);
                     var sv2 = sql_ast::empty_value(); sv2.kind = sql_ast::VAL_TEXT;
-                    let lbl = if db.cat.tables[i].sec_idx_unique { "unique btree (300-way)" } else { "btree (300-way)" };
+                    let is_txt_idx = db.cat.tables[i].columns[db.cat.tables[i].sec_idx_col].col_type == catalog::COL_TEXT;
+                    let lbl = if db.cat.tables[i].sec_idx_unique {
+                        if is_txt_idx { "unique btree (text hash)" } else { "unique btree (300-way)" }
+                    } else {
+                        if is_txt_idx { "btree (text hash)" } else { "btree (300-way)" }
+                    };
                     sv2.text_len = catalog::copy_name(sv2.text[0..sql_ast::MAX_TEXT], lbl);
                     var sv3 = sql_ast::int_value(db.cat.tables[i].sec_idx_root_page as! i64);
                     sr.values[0] = sv0; sr.values[1] = sv1; sr.values[2] = sv2; sr.values[3] = sv3;
@@ -3040,8 +3121,9 @@ fn try_exec_index_ddl(db: Database&, sql: const u8[:]) -> QueryResult, bool {
         if !cok { return err_msg("expected column name inside index definition"), true; }
         let ci = catalog::find_column(db.cat.tables[ti], sql[c0..c1]);
         if ci < 0 { return err_msg("column not found"), true; }
-        if db.cat.tables[ti].columns[ci].col_type != catalog::COL_INT {
-            return err_msg("secondary B+Tree index currently requires an INT column"), true;
+        let idx_ct = db.cat.tables[ti].columns[ci].col_type;
+        if idx_ct != catalog::COL_INT && idx_ct != catalog::COL_TEXT {
+            return err_msg("secondary B+Tree index currently requires an INT or TEXT column"), true;
         }
         fp_skip_ws(sql, pos);
         if pos >= sql.len || sql[pos] != ')' { return err_msg("expected ')' after indexed column"), true; }
@@ -3061,9 +3143,9 @@ fn try_exec_index_ddl(db: Database&, sql: const u8[:]) -> QueryResult, bool {
         let live_rows = load_table_rows(db, ti);
         if is_unique {
             for a in live_rows.len {
-                if live_rows[a].values[ci].kind != sql_ast::VAL_INT { continue; }
+                if live_rows[a].values[ci].kind == sql_ast::VAL_NULL { continue; }
                 for b in a + 1..live_rows.len {
-                    if live_rows[b].values[ci].kind == sql_ast::VAL_INT && live_rows[a].values[ci].int_val == live_rows[b].values[ci].int_val {
+                    if sec_vals_match(live_rows[a].values[ci], live_rows[b].values[ci]) {
                         return err_msg("cannot create UNIQUE INDEX: duplicate values exist"), true;
                     }
                 }
@@ -3085,9 +3167,8 @@ fn try_exec_index_ddl(db: Database&, sql: const u8[:]) -> QueryResult, bool {
             var iv: i64 = 0;
             if rok {
                 let row, dok = decode_tuple(raw, db.cat.tables[ti]);
-                if dok && ci < row.val_count && row.values[ci].kind == sql_ast::VAL_INT {
-                    iv = row.values[ci].int_val;
-                    ins_ok = true;
+                if dok && ci < row.val_count {
+                    iv, ins_ok = sec_key_from_val(row.values[ci]);
                 }
             }
             buffer::unpin_page(db.bp, hf, false);

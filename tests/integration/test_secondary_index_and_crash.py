@@ -84,6 +84,29 @@ def main():
             assert "idx_emp" not in q2("SHOW INDEXES;").stdout
             assert q2("DROP INDEX IF EXISTS idx_emp;").returncode == 0
             ok("secondary index persisted across restart (SEC1), UNIQUE enforced, DROP INDEX works")
+
+            # TEXT secondary UNIQUE index (64-bit FNV-1a hash + exact byte check)
+            assert q2("CREATE TABLE accounts (id INT PRIMARY KEY, email TEXT, dept TEXT);").returncode == 0
+            assert q2("INSERT INTO accounts VALUES (1, 'budi@example.com', 'eng'), (2, 'sari@example.com', 'eng'), (3, 'andi@example.com', 'ops');").returncode == 0
+            assert q2("CREATE UNIQUE INDEX idx_email ON accounts (email);").returncode == 0
+            idx_t = q2("SHOW INDEXES;").stdout
+            assert "idx_email" in idx_t and "unique btree (text hash)" in idx_t, idx_t
+            assert q2("SELECT id FROM accounts WHERE email = 'sari@example.com';").stdout.strip() == "2"
+            dup_t = q2("INSERT INTO accounts VALUES (99, 'budi@example.com', 'sales');")
+            assert dup_t.returncode != 0 and "UNIQUE INDEX" in dup_t.stderr, dup_t.stderr
+            dup_tu = q2("UPDATE accounts SET email = 'andi@example.com' WHERE id = 2;")
+            assert dup_tu.returncode != 0 and "UNIQUE INDEX" in dup_tu.stderr, dup_tu.stderr
+            assert q2("UPDATE accounts SET email = 'sari.new@example.com' WHERE id = 2;").returncode == 0
+            assert q2("SELECT id FROM accounts WHERE email = 'sari.new@example.com';").stdout.strip() == "2"
+            assert q2("SELECT id FROM accounts WHERE email = 'sari@example.com';").stdout.strip() == ""
+            assert q2("VACUUM accounts;").returncode == 0
+            assert q2("SELECT id FROM accounts WHERE email = 'sari.new@example.com';").stdout.strip() == "2"
+            assert q2("DROP INDEX idx_email;").returncode == 0
+            # Non-unique secondary index must still return ALL matching rows
+            assert q2("CREATE INDEX idx_dept ON accounts (dept);").returncode == 0
+            eng_rows = [l for l in q2("SELECT id FROM accounts WHERE dept = 'eng';").stdout.strip().splitlines() if l]
+            assert len(eng_rows) == 2, eng_rows
+            ok("TEXT UNIQUE secondary index (FNV-1a + exact check) + non-unique multi-row lookup")
         finally:
             p2.terminate()
             p2.wait(timeout=5)

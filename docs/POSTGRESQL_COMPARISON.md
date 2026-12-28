@@ -10,7 +10,7 @@ Dokumen ini membandingkan **LlamaDB `v0.1.1.0`** (engine eksperimental baru berb
 |---|---|---|---|
 | **Storage Page** | 8 KB Slotted Page, default data checksum aktif (PG 18), FSM & VM | ✅ **8 KB Slotted Page + CRC32C checksum disegel saat flush (`0600` owner-only)** (`page.goose`, `buffer.goose`) | Tambah FSM & Visibility Map |
 | **Buffer Pool** | Shared buffers, Clock-sweep eviction, SLRU cache banks (PG 17) | ✅ **64-frame Clock eviction** (512 KB flat slab, zero-GC) + **O(1) direct-mapped lookup cache** | Perbesar pool & per-page latch |
-| **Indexing** | B+Tree, GIN, GiST, BRIN, Hash, B-Tree skip scan (PG 18) | ✅ **Persistent 300-way primary + secondary B+Tree (`CREATE [UNIQUE] INDEX` / `DROP INDEX`, `"SEC1"` catalog, O(log N) lookup, `VACUUM` rebuild)** | Multi-column composite indexes |
+| **Indexing** | B+Tree, GIN, GiST, BRIN, Hash, B-Tree skip scan (PG 18) | ✅ **Persistent 300-way primary + secondary B+Tree (`INT64` & FNV-1a `TEXT` hash w/ exact-byte check, `CREATE [UNIQUE] INDEX` / `DROP INDEX`, `"SEC1"` catalog, O(log N) lookup, `VACUUM` rebuild)** | Multi-index per table & composite indexes |
 | **WAL & Recovery** | Append-only WAL, CRC32C, checkpoint, PITR, WAL summarization (PG 17) | ✅ **Append-only `.wal` (`0600`) + 16 KB write buffer + CRC32C + auto-truncate torn tail + `CHECKPOINT` + `kill -9` durability** | ARIES redo/undo replay otomatis penuh |
 | **MVCC & TX** | Row versioning (`xmin`/`xmax`), Snapshot Isolation, `SAVEPOINT` | ✅ **`xmin`/`xmax` MVCC Snapshot Read Visibility** (concurrent readers non-blocking, no dirty reads, `25001` single-writer guard), atomic `ROLLBACK`, `SAVEPOINT`/`ROLLBACK TO`/`RELEASE`, orphan TX auto-rollback | Multi-writer per-row locking |
 | **VACUUM** | TidStore (PG 17), AIO `io_uring` (PG 18), eager freezing, autovacuum | ✅ **Physical `VACUUM [table]`** (compaction + guard di luar transaksi aktif) | Autovacuum background |
@@ -42,6 +42,6 @@ Dokumen ini membandingkan **LlamaDB `v0.1.1.0`** (engine eksperimental baru berb
 ## Roadmap Berikutnya (`v0.2.0.0`)
 1. **ARIES Redo/Undo Replay** otomatis dari `.wal` untuk transaksi terpotong saat crash.
 2. **Multi-writer concurrency** (per-row / per-page locking) di atas MVCC snapshot read yang sudah berjalan.
-3. **Tipe data tambahan:** `FLOAT64`, `TIMESTAMP`, dan overflow/TOAST page untuk teks panjang (>256 byte).
-4. **Secondary Index & Cost-Based Optimizer (CBO)** berbasis statistik tabel.
+3. **Tipe data & storage lanjutan:** `TIMESTAMP`, dan overflow/TOAST page untuk teks/JSON panjang (>256 byte).
+4. **Multi-index per tabel & Cost-Based Optimizer (CBO)** berbasis statistik tabel.
 5. **Subquery, `CTE` (`WITH ... AS`), dan window functions**, serta **RBAC (`CREATE ROLE`, `GRANT`/`REVOKE`)**.
