@@ -452,6 +452,8 @@ fn apply_undo_stack(db: Database&) -> i64 {
 }
 
 // Validates NOT NULL, PRIMARY KEY, and UNIQUE constraints against live rows.
+// Uses O(1) monotonic high-water mark when the ONLY unique column is an INT PK
+// and the incoming value is strictly greater than all previously inserted PKs.
 fn check_constraints(db: Database&, ti: i64, row_vals: const sql_ast::Value[:], skip_row_id: i64) -> u8[>..], bool {
     var em: u8[>..] = [];
     for c in db.cat.tables[ti].col_count {
@@ -461,15 +463,27 @@ fn check_constraints(db: Database&, ti: i64, row_vals: const sql_ast::Value[:], 
             return em, false;
         }
     }
-    // Check UNIQUE / PRIMARY KEY columns if any exist.
-    var has_unique = false;
+    var unique_count: i64 = 0;
+    var sole_pk_col: i64 = -1;
     for c in db.cat.tables[ti].col_count {
-        if (db.cat.tables[ti].columns[c].flags & (catalog::FLAG_UNIQUE | catalog::FLAG_PRIMARY_KEY)) != 0 {
-            has_unique = true;
-            break;
+        let fl = db.cat.tables[ti].columns[c].flags;
+        if (fl & (catalog::FLAG_UNIQUE | catalog::FLAG_PRIMARY_KEY)) != 0 {
+            unique_count = unique_count + 1;
+            if (fl & catalog::FLAG_PRIMARY_KEY) != 0 && db.cat.tables[ti].columns[c].col_type == catalog::COL_INT {
+                sole_pk_col = c;
+            }
         }
     }
-    if !has_unique { return em, true; }
+    if unique_count == 0 { return em, true; }
+    // O(1) fast path: ONLY active when has_max_pk is guaranteed accurate (fresh table
+    // or all inserts tracked in this session) AND incoming value > max_int_pk.
+    if skip_row_id < 0 && unique_count == 1 && sole_pk_col >= 0
+        && db.cat.tables[ti].has_max_pk
+        && row_vals[sole_pk_col].kind == sql_ast::VAL_INT {
+        if row_vals[sole_pk_col].int_val > db.cat.tables[ti].max_int_pk {
+            return em, true;
+        }
+    }
 
     var keys: i64[>..] = [];
     var pages: u64[>..] = [];
@@ -771,6 +785,8 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         db.cat.tables[ti].heap_last_page = 0;
         db.cat.tables[ti].index_root_page = new_root;
         db.cat.tables[ti].next_row_id = 1;
+        db.cat.tables[ti].max_int_pk = 0;
+        db.cat.tables[ti].has_max_pk = true; // freshly emptied -> HWM is exact
         catalog::save(db.cat, db.bp, db.dm);
         buffer::flush_all(db.bp, db.dm);
         return ok_msg("TRUNCATE TABLE", 0);
@@ -905,6 +921,8 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         }
         tbl.index_root_page = idx_root;
         tbl.next_row_id = 1;
+        tbl.max_int_pk = 0;
+        tbl.has_max_pk = true; // fresh empty table -> HWM is exact
         db.cat.tables[db.cat.table_count] = tbl;
         db.cat.table_count = db.cat.table_count + 1;
         catalog::save(db.cat, db.bp, db.dm);
@@ -964,6 +982,19 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
 
         let rid = db.cat.tables[ti].next_row_id;
         db.cat.tables[ti].next_row_id = rid + 1;
+        // Maintain monotonic high-water mark when tracking is active (or on first insert).
+        if db.cat.tables[ti].has_max_pk {
+            for c in cc {
+                if (db.cat.tables[ti].columns[c].flags & catalog::FLAG_PRIMARY_KEY) != 0
+                    && db.cat.tables[ti].columns[c].col_type == catalog::COL_INT
+                    && row_vals[c].kind == sql_ast::VAL_INT {
+                    let pv = row_vals[c].int_val;
+                    if pv > db.cat.tables[ti].max_int_pk {
+                        db.cat.tables[ti].max_int_pk = pv;
+                    }
+                }
+            }
+        }
         let xmin = if db.tm.active { db.tm.current_tx_id } else { 0 };
         let tup = encode_tuple(xmin, rid, row_vals[0..cc], cc);
         let rpage, rslot, hok = insert_row_heap(db, ti, tup[0..tup.len]);
@@ -1497,6 +1528,18 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             let npage, nslot, hok = insert_row_heap(db, ti, tup[0..tup.len]);
             if hok {
                 btree::insert(db.bp, db.dm, db.cat.tables[ti].index_root_page, upd_keys[i], npage, nslot);
+                if db.cat.tables[ti].has_max_pk {
+                    for c in db.cat.tables[ti].col_count {
+                        if (db.cat.tables[ti].columns[c].flags & catalog::FLAG_PRIMARY_KEY) != 0
+                            && db.cat.tables[ti].columns[c].col_type == catalog::COL_INT
+                            && nr.values[c].kind == sql_ast::VAL_INT {
+                            let pv = nr.values[c].int_val;
+                            if pv > db.cat.tables[ti].max_int_pk {
+                                db.cat.tables[ti].max_int_pk = pv;
+                            }
+                        }
+                    }
+                }
                 tx::push_undo(db.tm, tx::UndoEntry {
                     kind: tx::UNDO_UPDATE,
                     tbl_idx: ti,

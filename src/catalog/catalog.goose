@@ -32,6 +32,8 @@ struct TableDef {
     heap_last_page: u64,
     index_root_page: u64,
     next_row_id: i64,
+    max_int_pk: i64,
+    has_max_pk: bool,
     dropped: bool,
 }
 
@@ -54,6 +56,8 @@ fn empty_table() -> TableDef {
         heap_last_page: 0,
         index_root_page: 0,
         next_row_id: 1,
+        max_int_pk: 0,
+        has_max_pk: false,
         dropped: false,
     };
 }
