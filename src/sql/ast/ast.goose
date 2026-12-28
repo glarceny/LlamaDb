@@ -20,6 +20,7 @@ let STMT_ALTER_ADD_COL: u8 = 15;
 let STMT_ALTER_RENAME: u8 = 16;
 let STMT_CHECKPOINT: u8 = 17;
 let STMT_SHOW_STATS: u8 = 18;
+let STMT_DESCRIBE: u8 = 19;
 
 let VAL_INT: u8 = 1;
 let VAL_TEXT: u8 = 2;
@@ -103,6 +104,9 @@ struct Statement {
     kind: u8,
     table_name: u8[64],
     table_len: i64,
+    // CREATE / DROP flags
+    if_not_exists: bool,
+    if_exists: bool,
     // CREATE TABLE
     col_specs: ColSpec[16],
     col_spec_count: i64,
@@ -116,21 +120,25 @@ struct Statement {
     select_distinct: bool,
     select_cols: NameBuf[16],
     select_col_count: i64,
-    // INNER JOIN
+    // INNER / LEFT JOIN
     has_join: bool,
+    join_is_left: bool,
     join_table: u8[64],
     join_table_len: i64,
     join_left_col: u8[64],
     join_left_len: i64,
     join_right_col: u8[64],
     join_right_len: i64,
-    // Aggregate + optional GROUP BY
+    // Aggregate + optional GROUP BY + HAVING
     agg_kind: u8,
     agg_col: u8[64],
     agg_col_len: i64,
     has_group_by: bool,
     group_col: u8[64],
     group_col_len: i64,
+    has_having: bool,
+    having_op: u8,
+    having_val: Value,
     // Literal SELECT (no FROM)
     expr_is_version: bool,
     expr_val: Value,
@@ -191,6 +199,8 @@ fn empty_stmt() -> Statement {
         kind: STMT_NONE,
         table_name: [0; 64],
         table_len: 0,
+        if_not_exists: false,
+        if_exists: false,
         col_specs: [empty_col_spec(); 16],
         col_spec_count: 0,
         insert_cols: [empty_name(); 16],
@@ -202,6 +212,7 @@ fn empty_stmt() -> Statement {
         select_cols: [empty_name(); 16],
         select_col_count: 0,
         has_join: false,
+        join_is_left: false,
         join_table: [0; 64],
         join_table_len: 0,
         join_left_col: [0; 64],
@@ -214,6 +225,9 @@ fn empty_stmt() -> Statement {
         has_group_by: false,
         group_col: [0; 64],
         group_col_len: 0,
+        has_having: false,
+        having_op: OP_EQ,
+        having_val: empty_value(),
         expr_is_version: false,
         expr_val: empty_value(),
         is_explain: false,

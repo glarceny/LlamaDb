@@ -210,6 +210,11 @@ fn parse_create_table(p: Parser&, toks: const sql_lexer::Token[:]) -> sql_ast::S
     var st = sql_ast::empty_stmt();
     st.kind = sql_ast::STMT_CREATE_TABLE;
     if !expect_kw(p, toks, "TABLE", "expected TABLE after CREATE") { return st, false; }
+    if eat_kw(p, toks, "IF") {
+        if !expect_kw(p, toks, "NOT", "expected NOT after IF") { return st, false; }
+        if !expect_kw(p, toks, "EXISTS", "expected EXISTS after IF NOT") { return st, false; }
+        st.if_not_exists = true;
+    }
     let name_t = cur(p, toks);
     if name_t.kind != sql_lexer::TOK_IDENT {
         fail(p, "expected table name");
@@ -459,10 +464,15 @@ fn parse_select(p: Parser&, toks: const sql_lexer::Token[:]) -> sql_ast::Stateme
     st.table_len = catalog::copy_name(st.table_name[0..64], name_t.text[0..name_t.text_len]);
     advance(p, toks);
 
-    // Optional INNER JOIN / JOIN ... ON left_col = right_col
+    // Optional INNER JOIN / LEFT [OUTER] JOIN / JOIN ... ON left_col = right_col
     if eat_kw(p, toks, "INNER") {
         if !expect_kw(p, toks, "JOIN", "expected JOIN after INNER") { return st, false; }
         st.has_join = true;
+    } else if eat_kw(p, toks, "LEFT") {
+        eat_kw(p, toks, "OUTER");
+        if !expect_kw(p, toks, "JOIN", "expected JOIN after LEFT") { return st, false; }
+        st.has_join = true;
+        st.join_is_left = true;
     } else if eat_kw(p, toks, "JOIN") {
         st.has_join = true;
     }
@@ -496,6 +506,35 @@ fn parse_select(p: Parser&, toks: const sql_lexer::Token[:]) -> sql_ast::Stateme
         if !gok { fail(p, "expected column name after GROUP BY"); return st, false; }
         st.has_group_by = true;
         st.group_col_len = glen;
+    }
+
+    if eat_kw(p, toks, "HAVING") {
+        // Accepts HAVING <agg_or_col> [(*|col)] <op> <val>
+        if is_agg_call(p, toks) {
+            advance(p, toks); // agg name
+            if cur(p, toks).kind == sql_lexer::TOK_LPAREN {
+                advance(p, toks);
+                while cur(p, toks).kind != sql_lexer::TOK_RPAREN && cur(p, toks).kind != sql_lexer::TOK_EOF { advance(p, toks); }
+                if cur(p, toks).kind == sql_lexer::TOK_RPAREN { advance(p, toks); }
+            }
+        } else if cur(p, toks).kind == sql_lexer::TOK_IDENT {
+            advance(p, toks);
+        }
+        let op_t = cur(p, toks);
+        var op: u8 = 0;
+        if op_t.kind == sql_lexer::TOK_EQ { op = sql_ast::OP_EQ; }
+        else if op_t.kind == sql_lexer::TOK_NEQ { op = sql_ast::OP_NEQ; }
+        else if op_t.kind == sql_lexer::TOK_LT { op = sql_ast::OP_LT; }
+        else if op_t.kind == sql_lexer::TOK_LTE { op = sql_ast::OP_LTE; }
+        else if op_t.kind == sql_lexer::TOK_GT { op = sql_ast::OP_GT; }
+        else if op_t.kind == sql_lexer::TOK_GTE { op = sql_ast::OP_GTE; }
+        else { fail(p, "expected comparison operator in HAVING clause"); return st, false; }
+        advance(p, toks);
+        let hv, hok = parse_value(p, toks);
+        if !hok { return st, false; }
+        st.has_having = true;
+        st.having_op = op;
+        st.having_val = hv;
     }
 
     if eat_kw(p, toks, "ORDER") {
@@ -618,9 +657,21 @@ fn parse(sql: const u8[:]) -> sql_ast::Statement, u8[>..], bool {
     if eat_kw(p, toks, "CREATE") { st, ok = parse_create_table(p, toks); }
     else if eat_kw(p, toks, "DROP") {
         if !expect_kw(p, toks, "TABLE", "expected TABLE after DROP") { return st, err_vec(p), false; }
+        if eat_kw(p, toks, "IF") {
+            if !expect_kw(p, toks, "EXISTS", "expected EXISTS after IF") { return st, err_vec(p), false; }
+            st.if_exists = true;
+        }
         let nt = cur(p, toks);
         if nt.kind != sql_lexer::TOK_IDENT { fail(p, "expected table name"); return st, err_vec(p), false; }
         st.kind = sql_ast::STMT_DROP_TABLE;
+        st.table_len = catalog::copy_name(st.table_name[0..64], nt.text[0..nt.text_len]);
+        advance(p, toks);
+        ok = true;
+    }
+    else if eat_kw(p, toks, "DESCRIBE") || eat_kw(p, toks, "DESC") {
+        let nt = cur(p, toks);
+        if nt.kind != sql_lexer::TOK_IDENT { fail(p, "expected table name after DESCRIBE"); return st, err_vec(p), false; }
+        st.kind = sql_ast::STMT_DESCRIBE;
         st.table_len = catalog::copy_name(st.table_name[0..64], nt.text[0..nt.text_len]);
         advance(p, toks);
         ok = true;

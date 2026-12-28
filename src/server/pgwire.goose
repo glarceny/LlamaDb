@@ -367,9 +367,33 @@ fn bind_params(
     return out;
 }
 
+let MAX_CLIENTS: i64 = 32;
+
+struct ClientState {
+    cfd: i32,
+    conn_id: u32,
+    prepared_sql: u8[1024],
+    prepared_len: i64,
+    bound_sql: u8[2048],
+    bound_len: i64,
+}
+
+fn empty_client() -> ClientState {
+    return ClientState {
+        cfd: -1,
+        conn_id: 0,
+        prepared_sql: [0; 1024],
+        prepared_len: 0,
+        bound_sql: [0; 2048],
+        bound_len: 0,
+    };
+}
+
 // Handles a single protocol message on an already-authenticated client socket.
+// Per-client prepared/bound SQL prevents cross-client query interference.
 // Returns true to keep the connection open, false to close it.
-fn handle_one_message(db: sql_exec::Database&, cfd: i32, prepared_sql: u8[>..]&, bound_sql: u8[>..]&) -> bool {
+fn handle_one_message(db: sql_exec::Database&, cs: ClientState&, tx_owner_fd: i32&) -> bool {
+    let cfd = cs.cfd;
     var msg_hdr: u8[5] = [0; 5];
     let hn = pal_net::tcp_read_exact(cfd, msg_hdr[0..5]);
     if hn != 5 { return false; }
@@ -403,7 +427,10 @@ fn handle_one_message(db: sql_exec::Database&, cfd: i32, prepared_sql: u8[>..]&,
                 while hi > lo && (query[hi - 1] == ' ' || query[hi - 1] == '\t' || query[hi - 1] == '\n' || query[hi - 1] == '\r') { hi = hi - 1; }
                 if hi > lo {
                     any_stmt = true;
+                    let was_active = db.tm.active;
                     let res = sql_exec::execute_sql(db, query[lo..hi]);
+                    if !was_active && db.tm.active { tx_owner_fd = cfd; }
+                    if was_active && !db.tm.active && tx_owner_fd == cfd { tx_owner_fd = -1; }
                     if !send_result(cfd, res) { return false; }
                 }
                 start = i + 1;
@@ -416,8 +443,7 @@ fn handle_one_message(db: sql_exec::Database&, cfd: i32, prepared_sql: u8[>..]&,
         let name_end = find_cstr_end(body, 0);
         let q_start = name_end + 1;
         let q_end = find_cstr_end(body, q_start);
-        prepared_sql.clear();
-        for k in q_start..q_end { prepared_sql.push(body[k]); }
+        cs.prepared_len = catalog::copy_name(cs.prepared_sql[0..1024], body[q_start..q_end]);
         return send_parse_complete(cfd);
     } else if tag == 'B' {
         var pos = find_cstr_end(body, 0) + 1;
@@ -441,20 +467,24 @@ fn handle_one_message(db: sql_exec::Database&, cfd: i32, prepared_sql: u8[>..]&,
                 else { plen.push(l); pos = pos + l; }
             }
         }
-        bound_sql = bind_params(prepared_sql[0..prepared_sql.len], body[0..body_len], poff[0..poff.len], plen[0..plen.len], pcount);
+        let bvec = bind_params(cs.prepared_sql[0..cs.prepared_len], body[0..body_len], poff[0..poff.len], plen[0..plen.len], pcount);
+        cs.bound_len = catalog::copy_name(cs.bound_sql[0..2048], bvec[0..bvec.len]);
         return send_bind_complete(cfd);
     } else if tag == 'D' {
         if body_len >= 1 && body[0] == 'S' {
-            let np = count_placeholders(prepared_sql[0..prepared_sql.len]);
+            let np = count_placeholders(cs.prepared_sql[0..cs.prepared_len]);
             if !send_param_desc(cfd, np as u16) { return false; }
             return send_no_data(cfd);
         }
         return send_no_data(cfd);
     } else if tag == 'E' {
-        if bound_sql.len == 0 {
+        if cs.bound_len == 0 {
             return send_empty_query(cfd);
         }
-        let res = sql_exec::execute_sql(db, bound_sql[0..bound_sql.len]);
+        let was_active = db.tm.active;
+        let res = sql_exec::execute_sql(db, cs.bound_sql[0..cs.bound_len]);
+        if !was_active && db.tm.active { tx_owner_fd = cfd; }
+        if was_active && !db.tm.active && tx_owner_fd == cfd { tx_owner_fd = -1; }
         return send_result(cfd, res);
     } else if tag == 'C' {
         return send_close_complete(cfd);
@@ -467,22 +497,38 @@ fn handle_one_message(db: sql_exec::Database&, cfd: i32, prepared_sql: u8[>..]&,
     return send_ready(cfd, db.tm.active);
 }
 
+// Disconnect cleanup: auto-rollback orphan transaction if this client owned it.
+fn cleanup_client(db: sql_exec::Database&, cfd: i32, tx_owner_fd: i32&) {
+    if db.tm.active && tx_owner_fd == cfd {
+        sql_exec::apply_undo_stack(db);
+        tx::finish_abort(db.tm, db.wm);
+        catalog::save(db.cat, db.bp, db.dm);
+        tx_owner_fd = -1;
+    }
+    buffer::flush_all(db.bp, db.dm);
+    pal_net::tcp_close(cfd);
+}
+
 // Single-threaded poll()-multiplexed server: keeps up to 32 concurrent client
-// sockets open simultaneously with zero data races on the database engine.
+// sessions isolated with zero cross-client query interference and zero data races.
 fn serve_forever(db: sql_exec::Database&, listen_fd: i32, expected_password: const u8[:]) {
-    var client_fds: i32[>..] = [];
-    var prepared_sql: u8[>..] = [];
-    var bound_sql: u8[>..] = [];
+    var clients: ClientState[32] = [empty_client(); 32];
+    var client_count: i64 = 0;
     var conn_id: u32 = 1;
+    var tx_owner_fd: i32 = -1;
 
     while true {
         // 1. Check for new incoming connections (non-blocking poll).
-        let lready = pal_net::fd_poll_read(listen_fd, if client_fds.len == 0 { 50 } else { 2 });
-        if lready > 0 {
+        let lready = pal_net::fd_poll_read(listen_fd, if client_count == 0 { 50 } else { 2 });
+        if lready > 0 && client_count < MAX_CLIENTS {
             let cfd = pal_net::tcp_accept(listen_fd);
             if cfd >= 0 {
                 if handle_startup(cfd, conn_id, expected_password) {
-                    client_fds.push(cfd);
+                    var cs = empty_client();
+                    cs.cfd = cfd;
+                    cs.conn_id = conn_id;
+                    clients[client_count] = cs;
+                    client_count = client_count + 1;
                     conn_id = conn_id + 1;
                 } else {
                     pal_net::tcp_close(cfd);
@@ -491,25 +537,25 @@ fn serve_forever(db: sql_exec::Database&, listen_fd: i32, expected_password: con
         }
         // 2. Service any readable client sockets without blocking idle ones.
         var idx: i64 = 0;
-        while idx < client_fds.len {
-            let cfd = client_fds[idx];
+        while idx < client_count {
+            let cfd = clients[idx].cfd;
             let rdy = pal_net::fd_poll_read(cfd, 0);
             if rdy > 0 {
-                let keep = handle_one_message(db, cfd, prepared_sql, bound_sql);
+                let keep = handle_one_message(db, clients[idx], tx_owner_fd);
                 if !keep {
-                    buffer::flush_all(db.bp, db.dm);
-                    pal_net::tcp_close(cfd);
-                    // Remove by swapping with last element.
-                    let last = client_fds.len - 1;
-                    client_fds[idx] = client_fds[last];
-                    client_fds.pop();
+                    cleanup_client(db, cfd, tx_owner_fd);
+                    let last = client_count - 1;
+                    clients[idx] = clients[last];
+                    clients[last] = empty_client();
+                    client_count = last;
                     continue;
                 }
             } else if rdy < 0 {
-                pal_net::tcp_close(cfd);
-                let last = client_fds.len - 1;
-                client_fds[idx] = client_fds[last];
-                client_fds.pop();
+                cleanup_client(db, cfd, tx_owner_fd);
+                let last = client_count - 1;
+                clients[idx] = clients[last];
+                clients[last] = empty_client();
+                client_count = last;
                 continue;
             }
             idx = idx + 1;

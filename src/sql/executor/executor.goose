@@ -792,9 +792,45 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         res.affected = res.rows.len;
         return res;
     }
+    if st.kind == sql_ast::STMT_DESCRIBE {
+        let ti = catalog::find_table(db.cat, st.table_name[0..st.table_len]);
+        if ti < 0 { return err_msg("table not found"); }
+        var res = ok_msg("OK", 0);
+        res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "column");
+        res.col_names[1].len = catalog::copy_name(res.col_names[1].data[0..64], "type");
+        res.col_names[2].len = catalog::copy_name(res.col_names[2].data[0..64], "constraints");
+        res.col_types[0] = catalog::COL_TEXT;
+        res.col_types[1] = catalog::COL_TEXT;
+        res.col_types[2] = catalog::COL_TEXT;
+        res.col_count = 3;
+        for c in db.cat.tables[ti].col_count {
+            var r = empty_row(c);
+            let col = db.cat.tables[ti].columns[c];
+            r.values[0].kind = sql_ast::VAL_TEXT;
+            r.values[0].text_len = catalog::copy_name(r.values[0].text[0..sql_ast::MAX_TEXT], col.name[0..col.name_len]);
+            r.values[1].kind = sql_ast::VAL_TEXT;
+            r.values[1].text_len = catalog::copy_name(r.values[1].text[0..sql_ast::MAX_TEXT], catalog::type_name(col.col_type));
+            var cs: u8[>..] = [];
+            if (col.flags & catalog::FLAG_PRIMARY_KEY) != 0 { cs.append("PRIMARY KEY"); }
+            else {
+                if (col.flags & catalog::FLAG_UNIQUE) != 0 { cs.append("UNIQUE"); }
+                if (col.flags & catalog::FLAG_NOT_NULL) != 0 {
+                    if cs.len > 0 { cs.append(" "); }
+                    cs.append("NOT NULL");
+                }
+            }
+            r.values[2].kind = sql_ast::VAL_TEXT;
+            r.values[2].text_len = catalog::copy_name(r.values[2].text[0..sql_ast::MAX_TEXT], cs);
+            r.val_count = 3;
+            res.rows.push(r);
+        }
+        res.affected = res.rows.len;
+        return res;
+    }
     if st.kind == sql_ast::STMT_CREATE_TABLE {
         let tname = st.table_name[0..st.table_len];
         if catalog::find_table(db.cat, tname) >= 0 {
+            if st.if_not_exists { return ok_msg("CREATE TABLE", 0); }
             return err_msg("table already exists");
         }
         if db.cat.table_count >= catalog::MAX_TABLES {
@@ -820,7 +856,10 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
     }
     if st.kind == sql_ast::STMT_DROP_TABLE {
         let ti = catalog::find_table(db.cat, st.table_name[0..st.table_len]);
-        if ti < 0 { return err_msg("table not found"); }
+        if ti < 0 {
+            if st.if_exists { return ok_msg("DROP TABLE", 0); }
+            return err_msg("table not found");
+        }
         db.cat.tables[ti].dropped = true;
         catalog::save(db.cat, db.bp, db.dm);
         buffer::flush_all(db.bp, db.dm);
@@ -996,7 +1035,7 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             }
         }
 
-        // Scan left table (+ optional INNER JOIN with right table)
+        // Scan left table (+ optional INNER / LEFT JOIN with right table)
         var left_rows = load_table_rows(db, ti);
         var combined: Row[>..] = [];
         if st.has_join {
@@ -1004,29 +1043,47 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
             let li = resolve_col(sch, st.join_left_col[0..st.join_left_len]);
             let ri_full = resolve_col(sch, st.join_right_col[0..st.join_right_len]);
             let lcc = db.cat.tables[ti].col_count;
+            let rcc = db.cat.tables[jti].col_count;
             let ri = ri_full - lcc;
-            if li < 0 || li >= lcc || ri < 0 || ri >= db.cat.tables[jti].col_count {
+            if li < 0 || li >= lcc || ri < 0 || ri >= rcc {
                 return err_msg("unknown column in JOIN ON clause");
             }
             for a in left_rows.len {
                 let lv = left_rows[a].values[li];
-                if lv.kind == sql_ast::VAL_NULL { continue; }
-                for b in right_rows.len {
-                    let rv = right_rows[b].values[ri];
-                    if rv.kind == sql_ast::VAL_NULL { continue; }
-                    if compare_values(lv, rv) == 0 {
-                        var jr = empty_row(left_rows[a].row_id);
-                        var pos: i64 = 0;
-                        for c in lcc {
-                            if pos < 16 { jr.values[pos] = left_rows[a].values[c]; pos = pos + 1; }
+                var any_match = false;
+                if lv.kind != sql_ast::VAL_NULL {
+                    for b in right_rows.len {
+                        let rv = right_rows[b].values[ri];
+                        if rv.kind == sql_ast::VAL_NULL { continue; }
+                        if compare_values(lv, rv) == 0 {
+                            any_match = true;
+                            var jr = empty_row(left_rows[a].row_id);
+                            var pos: i64 = 0;
+                            for c in lcc {
+                                if pos < 16 { jr.values[pos] = left_rows[a].values[c]; pos = pos + 1; }
+                            }
+                            for c in right_rows[b].val_count {
+                                if pos < 16 { jr.values[pos] = right_rows[b].values[c]; pos = pos + 1; }
+                            }
+                            jr.val_count = pos;
+                            if match_where_schema(jr, sch, st.where_clause) {
+                                combined.push(jr);
+                            }
                         }
-                        for c in right_rows[b].val_count {
-                            if pos < 16 { jr.values[pos] = right_rows[b].values[c]; pos = pos + 1; }
-                        }
-                        jr.val_count = pos;
-                        if match_where_schema(jr, sch, st.where_clause) {
-                            combined.push(jr);
-                        }
+                    }
+                }
+                if !any_match && st.join_is_left {
+                    var jr = empty_row(left_rows[a].row_id);
+                    var pos: i64 = 0;
+                    for c in lcc {
+                        if pos < 16 { jr.values[pos] = left_rows[a].values[c]; pos = pos + 1; }
+                    }
+                    for _ in rcc {
+                        if pos < 16 { jr.values[pos] = sql_ast::null_value(); pos = pos + 1; }
+                    }
+                    jr.val_count = pos;
+                    if match_where_schema(jr, sch, st.where_clause) {
+                        combined.push(jr);
                     }
                 }
             }
@@ -1074,6 +1131,18 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
                 if st.agg_kind != sql_ast::AGG_NONE {
                     out_r.values[1] = compute_agg_value(grp_rows[0..grp_rows.len], st.agg_kind, agg_idx);
                     out_r.val_count = 2;
+                }
+                if st.has_having {
+                    let hv_check = if out_r.val_count >= 2 { out_r.values[1] } else { out_r.values[0] };
+                    let hcmp = compare_values(hv_check, st.having_val);
+                    var hpass = false;
+                    if st.having_op == sql_ast::OP_EQ { hpass = hcmp == 0; }
+                    else if st.having_op == sql_ast::OP_NEQ { hpass = hcmp != 0; }
+                    else if st.having_op == sql_ast::OP_LT { hpass = hcmp < 0; }
+                    else if st.having_op == sql_ast::OP_LTE { hpass = hcmp <= 0; }
+                    else if st.having_op == sql_ast::OP_GT { hpass = hcmp > 0; }
+                    else if st.having_op == sql_ast::OP_GTE { hpass = hcmp >= 0; }
+                    if !hpass { continue; }
                 }
                 res.rows.push(out_r);
             }
@@ -1262,7 +1331,11 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         var slots: u64[>..] = [];
         btree::scan_range(db.bp, db.dm, db.cat.tables[ti].index_root_page, 0, 0x7FFFFFFFFFFFFFFF, keys, pages, slots);
         let tid = if db.tm.active { db.tm.current_tx_id } else { 1 };
-        var updated: i64 = 0;
+        // Two-phase atomic UPDATE: validate ALL target rows before mutating ANY row.
+        var upd_keys: i64[>..] = [];
+        var upd_old_pages: u64[>..] = [];
+        var upd_old_slots: u64[>..] = [];
+        var upd_new_rows: Row[>..] = [];
         for i in keys.len {
             let f, ok = buffer::fetch_page(db.bp, db.dm, pages[i]);
             if !ok { continue; }
@@ -1283,23 +1356,48 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
                 }
                 let cerr, cok = check_constraints(db, ti, new_row.values[0..new_row.val_count], keys[i]);
                 if !cok { return err_msg(cerr); }
-                mark_tuple_dead(db, pages[i], slots[i], tid);
-                let tup = encode_tuple(tid, keys[i], new_row.values[0..new_row.val_count], new_row.val_count);
-                let npage, nslot, hok = insert_row_heap(db, ti, tup[0..tup.len]);
-                if hok {
-                    btree::insert(db.bp, db.dm, db.cat.tables[ti].index_root_page, keys[i], npage, nslot);
-                    tx::push_undo(db.tm, tx::UndoEntry {
-                        kind: tx::UNDO_UPDATE,
-                        tbl_idx: ti,
-                        row_id: keys[i],
-                        new_page: npage,
-                        new_slot: nslot,
-                        old_page: pages[i],
-                        old_slot: slots[i],
-                    });
-                    tx::log_op(db.tm, db.wm, wal::REC_UPDATE, tup[0..tup.len]);
-                    updated = updated + 1;
+                upd_keys.push(keys[i]);
+                upd_old_pages.push(pages[i]);
+                upd_old_slots.push(slots[i]);
+                upd_new_rows.push(new_row);
+            }
+        }
+        // Check for intra-batch PK/UNIQUE collisions among updated rows themselves.
+        for a in upd_new_rows.len {
+            for b in a + 1..upd_new_rows.len {
+                for c in db.cat.tables[ti].col_count {
+                    let fl = db.cat.tables[ti].columns[c].flags;
+                    if (fl & (catalog::FLAG_UNIQUE | catalog::FLAG_PRIMARY_KEY)) != 0 {
+                        let va = upd_new_rows[a].values[c];
+                        let vb = upd_new_rows[b].values[c];
+                        if va.kind != sql_ast::VAL_NULL && vb.kind != sql_ast::VAL_NULL && compare_values(va, vb) == 0 {
+                            if (fl & catalog::FLAG_PRIMARY_KEY) != 0 { return err_msg("PRIMARY KEY constraint violation"); }
+                            return err_msg("UNIQUE constraint violation");
+                        }
+                    }
                 }
+            }
+        }
+        // Phase 2: apply all validated mutations atomically.
+        var updated: i64 = 0;
+        for i in upd_keys.len {
+            mark_tuple_dead(db, upd_old_pages[i], upd_old_slots[i], tid);
+            let nr = upd_new_rows[i];
+            let tup = encode_tuple(tid, upd_keys[i], nr.values[0..nr.val_count], nr.val_count);
+            let npage, nslot, hok = insert_row_heap(db, ti, tup[0..tup.len]);
+            if hok {
+                btree::insert(db.bp, db.dm, db.cat.tables[ti].index_root_page, upd_keys[i], npage, nslot);
+                tx::push_undo(db.tm, tx::UndoEntry {
+                    kind: tx::UNDO_UPDATE,
+                    tbl_idx: ti,
+                    row_id: upd_keys[i],
+                    new_page: npage,
+                    new_slot: nslot,
+                    old_page: upd_old_pages[i],
+                    old_slot: upd_old_slots[i],
+                });
+                tx::log_op(db.tm, db.wm, wal::REC_UPDATE, tup[0..tup.len]);
+                updated = updated + 1;
             }
         }
         catalog::save(db.cat, db.bp, db.dm);

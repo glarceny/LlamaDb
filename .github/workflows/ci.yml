@@ -1,0 +1,30 @@
+name: LlamaDB CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Goose v2026.6
+        run: |
+          mkdir -p "$HOME/.local/bin" "$HOME/.local/opt/goose"
+          curl -sSL -o /tmp/goose.tar.gz https://github.com/aardappel/goose/releases/download/v2026.6/goose-v2026.6-linux-x64.tar.gz
+          tar -xzf /tmp/goose.tar.gz -C "$HOME/.local/opt/goose"
+          ln -sf "$HOME/.local/opt/goose/goose-v2026.6-linux-x64/goose" "$HOME/.local/bin/goose"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Typecheck all Goose targets
+        run: make check
+
+      - name: Build CLI and TCP server binaries
+        run: make build-cli build-server
+
+      - name: Run unit and PostgreSQL Wire Protocol v3 integration tests
+        run: make test
