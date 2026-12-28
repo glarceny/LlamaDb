@@ -714,6 +714,9 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         return res;
     }
     if st.kind == sql_ast::STMT_ALTER_ADD_COL {
+        if db.tm.active {
+            return err_msg("ALTER TABLE cannot run inside a transaction block");
+        }
         let ti = catalog::find_table(db.cat, st.table_name[0..st.table_len]);
         if ti < 0 { return err_msg("table not found"); }
         if db.cat.tables[ti].col_count >= catalog::MAX_COLS {
@@ -734,6 +737,9 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         return ok_msg("ALTER TABLE", 0);
     }
     if st.kind == sql_ast::STMT_ALTER_RENAME {
+        if db.tm.active {
+            return err_msg("ALTER TABLE cannot run inside a transaction block");
+        }
         let ti = catalog::find_table(db.cat, st.table_name[0..st.table_len]);
         if ti < 0 { return err_msg("table not found"); }
         let nname = st.new_table_name[0..st.new_table_len];
@@ -949,6 +955,9 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
         return ok_msg("CREATE TABLE", 0);
     }
     if st.kind == sql_ast::STMT_DROP_TABLE {
+        if db.tm.active {
+            return err_msg("DROP TABLE cannot run inside a transaction block");
+        }
         let ti = catalog::find_table(db.cat, st.table_name[0..st.table_len]);
         if ti < 0 {
             if st.if_exists { return ok_msg("DROP TABLE", 0); }
@@ -2349,6 +2358,75 @@ fn try_pg_compat(db: Database&, sql: const u8[:]) -> QueryResult, bool {
     if fp_eat_kw(sql, pos, "RESET") {
         return ok_msg("RESET", 0), true;
     }
+    if fp_eat_kw(sql, pos, "ANALYZE") {
+        var target_ti: i64 = -1;
+        fp_skip_ws(sql, pos);
+        if pos < sql.len && sql[pos] != ';' {
+            let t0, t1, tok = fp_read_ident(sql, pos);
+            if !tok { return err_msg("expected table name or ';' after ANALYZE"), true; }
+            target_ti = catalog::find_table(db.cat, sql[t0..t1]);
+            if target_ti < 0 { return err_msg("table not found"), true; }
+        }
+        var res = ok_msg("ANALYZE", 0);
+        res.col_count = 4;
+        res.col_names[0].len = catalog::copy_name(res.col_names[0].data[0..64], "table_name");
+        res.col_names[1].len = catalog::copy_name(res.col_names[1].data[0..64], "live_rows");
+        res.col_names[2].len = catalog::copy_name(res.col_names[2].data[0..64], "dead_rows");
+        res.col_names[3].len = catalog::copy_name(res.col_names[3].data[0..64], "index_root_page");
+        res.col_types[0] = catalog::COL_TEXT;
+        res.col_types[1] = catalog::COL_INT;
+        res.col_types[2] = catalog::COL_INT;
+        res.col_types[3] = catalog::COL_INT;
+        for ti in db.cat.table_count {
+            if db.cat.tables[ti].dropped { continue; }
+            if target_ti >= 0 && ti != target_ti { continue; }
+            var live_cnt: i64 = 0;
+            var dead_cnt: i64 = 0;
+            var cur = db.cat.tables[ti].index_root_page;
+            for _ in 64 {
+                if cur == 0 { break; }
+                let f, ok = buffer::fetch_page(db.bp, db.dm, cur);
+                if !ok { break; }
+                let leaf = btree::is_leaf(buffer::frame_slice(db.bp, f));
+                if leaf { buffer::unpin_page(db.bp, f, false); break; }
+                let nxt = btree::get_link(buffer::frame_slice(db.bp, f));
+                buffer::unpin_page(db.bp, f, false);
+                cur = nxt;
+            }
+            while cur != 0 {
+                let lf, lok = buffer::fetch_page(db.bp, db.dm, cur);
+                if !lok { break; }
+                let n = btree::get_count(buffer::frame_slice(db.bp, lf));
+                for i in n {
+                    let rp = btree::leaf_page(buffer::frame_slice(db.bp, lf), i);
+                    let rs = btree::leaf_slot(buffer::frame_slice(db.bp, lf), i);
+                    let hf, hok = buffer::fetch_page(db.bp, db.dm, rp);
+                    if !hok { continue; }
+                    let raw, rok = page::get_tuple(buffer::frame_slice(db.bp, hf), rs as i64);
+                    if rok && raw.len >= TUP_HDR_SIZE {
+                        if raw[0] == 1 { live_cnt = live_cnt + 1; }
+                        else { dead_cnt = dead_cnt + 1; }
+                    }
+                    buffer::unpin_page(db.bp, hf, false);
+                }
+                let nxt_leaf = btree::get_link(buffer::frame_slice(db.bp, lf));
+                buffer::unpin_page(db.bp, lf, false);
+                cur = nxt_leaf;
+            }
+            var r = empty_row(ti);
+            var v0 = sql_ast::empty_value(); v0.kind = sql_ast::VAL_TEXT;
+            v0.text_len = catalog::copy_name(v0.text[0..sql_ast::MAX_TEXT], db.cat.tables[ti].name[0..db.cat.tables[ti].name_len]);
+            var v1 = sql_ast::empty_value(); v1.kind = sql_ast::VAL_INT; v1.int_val = live_cnt;
+            var v2 = sql_ast::empty_value(); v2.kind = sql_ast::VAL_INT; v2.int_val = dead_cnt;
+            var v3 = sql_ast::empty_value(); v3.kind = sql_ast::VAL_INT; v3.int_val = db.cat.tables[ti].index_root_page as! i64;
+            r.values[0] = v0; r.values[1] = v1; r.values[2] = v2; r.values[3] = v3;
+            r.val_count = 4;
+            res.rows.push(r);
+        }
+        res.affected = res.rows.len;
+        return res, true;
+    }
+    pos = 0;
     if fp_eat_kw(sql, pos, "DISCARD") {
         return ok_msg("DISCARD ALL", 0), true;
     }
@@ -2616,7 +2694,7 @@ fn execute_sql(db: Database&, sql: const u8[:]) -> QueryResult {
             if chit { return rc; }
             let r, hit = try_fast_pk_delete(db, sql);
             if hit { return r; }
-        } else if c0 == 'R' || c0 == 'r' {
+        } else if c0 == 'R' || c0 == 'r' || c0 == 'A' || c0 == 'a' {
             let rc, chit = try_pg_compat(db, sql);
             if chit { return rc; }
         }

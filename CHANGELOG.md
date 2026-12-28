@@ -4,6 +4,8 @@ All notable changes to **LlamaDB** are documented in this file.
 
 ## [Unreleased] (on top of v0.1.1.0)
 ### Added
+- **`ANALYZE;` / `ANALYZE <table>;`:** Reports live storage statistics (`table_name`, `live_rows`, `dead_rows`, `index_root_page`) straight from the B+Tree leaf chain and heap pages.
+- **`SECURITY.md`:** Added operator-grade security policy documenting controls, known limitations, hardening checklist, and responsible disclosure.
 - **Official `psql \dt` support:** Handles `pg_catalog.pg_class` + `pg_catalog.pg_namespace` introspection directly from the live catalog.
 - **`SHOW INDEXES;`:** Lists active tables with their persistent 300-way B+Tree index name and `root_page`.
 - **Built-in logical backup & restore (`DUMP;` / `DUMP <table>;`):** Emits re-runnable `CREATE TABLE` + `INSERT` SQL with `''` quote escaping, `NULL`, `INT`, `TEXT`, and `BOOL`.
@@ -14,6 +16,7 @@ All notable changes to **LlamaDB** are documented in this file.
 - **O(log N) fast-path PK `UPDATE` & `DELETE`:** Added `try_fast_pk_update()` and `try_fast_pk_delete()` bypassing full-table scans and the 38 KB `Statement` struct, completing the full zero-alloc OLTP CRUD fast-path quad (`INSERT`, `SELECT`, `UPDATE`, `DELETE`, `AGG`).
 
 ### Security
+- **DDL-in-TX integrity guard:** Rejected `DROP TABLE`, `ALTER TABLE ADD COLUMN`, and `ALTER TABLE RENAME TO` inside active `BEGIN` transactions so irreversible catalog mutations can never bypass `ROLLBACK`.
 - **`SCRAM-SHA-256` brute-force backoff:** Added `pal_sleep_ms()` (`poll(NULL, 0, ms)`) sleeping 250 ms on failed authentication attempts.
 - **WAL payload cap & overflow guard:** Added `MAX_WAL_PAYLOAD = 16 MB` and `rec_end < pos` check in `wal::open()`.
 - **Strict `catalog::load()` bounds checks:** Validates `tcount`, `nlen`, `ccount`, `clen`, and slice offsets before reading so malformed catalogs fail cleanly instead of crashing.
