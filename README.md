@@ -32,10 +32,10 @@ An experimental, open-source relational database management system (RDBMS) built
 
 | Mode | INSERT (500 rows, 1 TX) | Point SELECT p50 | Point SELECT p99 | DB File Size |
 |---|---:|---:|---:|---:|
-| **LlamaDB (embedded Goose)** | 19,433/s (25.7 ms) | **0.033 ms** (33 µs) | **0.159 ms** | 80.0 KB |
+| **LlamaDB (embedded Goose)** | **51,238/s** (9.76 ms) | **0.0058 ms** (5.78 µs) | **0.0144 ms** (14.4 µs) | 80.0 KB |
 | **LlamaDB (`--unix` socket)** | 4,906/s | 0.121 ms | — | 80.0 KB |
-| **LlamaDB (TCP PG Wire v3)** | 4,945/s *(18.4× vs initial 269/s)* | 0.18 ms | 0.41 ms | 80.0 KB |
-| **SQLite (embedded ref)** | 28,061–31,957/s | 0.03–0.04 ms | 0.37–0.44 ms | 20–32 KB |
+| **LlamaDB (TCP PG Wire v3)** | 6,057/s *(22.5× vs initial 269/s)* | 0.15 ms | 1.59 ms | 80.0 KB |
+| **SQLite (embedded ref)** | 24,596–28,817/s | 0.03–0.037 ms | 0.37–3.70 ms | 20–32 KB |
 
 Server RSS memory: **~8.8 MB**. Reproduce with `python3 bench/compare_sqlite.py` and `./build/bench_embedded`.
 

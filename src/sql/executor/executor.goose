@@ -1584,7 +1584,272 @@ fn execute_stmt(db: Database&, st: sql_ast::Statement&) -> QueryResult {
     return err_msg("unsupported statement");
 }
 
+// --- Zero-allocation OLTP fast paths (bypass 38 KB Statement struct memset/memcpy) ---
+// Strictly falls back to full sql_parser::parse() on ANY unsupported token or edge case.
+
+fn fp_skip_ws(s: const u8[:], pos: i64&) {
+    while pos < s.len && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r') {
+        pos = pos + 1;
+    }
+}
+
+fn fp_is_ident_ch(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+fn fp_is_ident_start(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+fn fp_eat_kw(s: const u8[:], pos: i64&, kw: const u8[:]) -> bool {
+    fp_skip_ws(s, pos);
+    if pos + kw.len > s.len { return false; }
+    for i in kw.len {
+        var a = s[pos + i];
+        if a >= 'a' && a <= 'z' { a = a - 32; }
+        if a != kw[i] { return false; }
+    }
+    if pos + kw.len < s.len && fp_is_ident_ch(s[pos + kw.len]) { return false; }
+    pos = pos + kw.len;
+    return true;
+}
+
+fn fp_read_ident(s: const u8[:], pos: i64&) -> i64, i64, bool {
+    fp_skip_ws(s, pos);
+    if pos >= s.len || !fp_is_ident_start(s[pos]) { return 0, 0, false; }
+    let start = pos;
+    while pos < s.len && fp_is_ident_ch(s[pos]) { pos = pos + 1; }
+    return start, pos, true;
+}
+
+fn fp_read_int(s: const u8[:], pos: i64&) -> i64, bool {
+    fp_skip_ws(s, pos);
+    if pos >= s.len { return 0, false; }
+    var neg = false;
+    if s[pos] == '-' {
+        neg = true;
+        pos = pos + 1;
+    }
+    if pos >= s.len || s[pos] < '0' || s[pos] > '9' { return 0, false; }
+    var val: i64 = 0;
+    while pos < s.len && s[pos] >= '0' && s[pos] <= '9' {
+        let d = (s[pos] - '0') as i64;
+        if val > (0x7FFFFFFFFFFFFFFF - d) / 10 { return 0, false; }
+        val = val * 10 + d;
+        pos = pos + 1;
+    }
+    if pos < s.len && (fp_is_ident_start(s[pos]) || s[pos] == '.') { return 0, false; }
+    if neg { val = 0 - val; }
+    return val, true;
+}
+
+fn try_fast_insert(db: Database&, sql: const u8[:]) -> QueryResult, bool {
+    var pos: i64 = 0;
+    if !fp_eat_kw(sql, pos, "INSERT") { return err_msg(""), false; }
+    if !fp_eat_kw(sql, pos, "INTO") { return err_msg(""), false; }
+    let t0, t1, tok = fp_read_ident(sql, pos);
+    if !tok { return err_msg(""), false; }
+    let ti = catalog::find_table(db.cat, sql[t0..t1]);
+    if ti < 0 { return err_msg(""), false; }
+    if !fp_eat_kw(sql, pos, "VALUES") { return err_msg(""), false; }
+    fp_skip_ws(sql, pos);
+    if pos >= sql.len || sql[pos] != '(' { return err_msg(""), false; }
+    pos = pos + 1;
+
+    let cc = db.cat.tables[ti].col_count;
+    var row_vals: sql_ast::Value[16] = [sql_ast::null_value(); 16];
+    for c in cc {
+        fp_skip_ws(sql, pos);
+        if pos >= sql.len { return err_msg(""), false; }
+        let ct = db.cat.tables[ti].columns[c].col_type;
+        if ct == catalog::COL_INT {
+            let iv, iok = fp_read_int(sql, pos);
+            if !iok { return err_msg(""), false; }
+            row_vals[c].kind = sql_ast::VAL_INT;
+            row_vals[c].int_val = iv;
+        } else if ct == catalog::COL_TEXT {
+            if sql[pos] != '\'' { return err_msg(""), false; }
+            pos = pos + 1;
+            let s0 = pos;
+            while pos < sql.len && sql[pos] != '\'' { pos = pos + 1; }
+            if pos >= sql.len { return err_msg(""), false; }
+            let slen = pos - s0;
+            if slen > sql_ast::MAX_TEXT { return err_msg(""), false; }
+            // Fall back if escaped quote '' follows.
+            if pos + 1 < sql.len && sql[pos + 1] == '\'' { return err_msg(""), false; }
+            row_vals[c].kind = sql_ast::VAL_TEXT;
+            row_vals[c].text_len = catalog::copy_name(row_vals[c].text[0..sql_ast::MAX_TEXT], sql[s0..pos]);
+            pos = pos + 1;
+        } else {
+            return err_msg(""), false;
+        }
+        fp_skip_ws(sql, pos);
+        if c + 1 < cc {
+            if pos >= sql.len || sql[pos] != ',' { return err_msg(""), false; }
+            pos = pos + 1;
+        } else {
+            if pos >= sql.len || sql[pos] != ')' { return err_msg(""), false; }
+            pos = pos + 1;
+        }
+    }
+    fp_skip_ws(sql, pos);
+    if pos < sql.len && sql[pos] == ';' { pos = pos + 1; }
+    fp_skip_ws(sql, pos);
+    if pos != sql.len { return err_msg(""), false; }
+
+    let cerr, cok = check_constraints(db, ti, row_vals[0..cc], -1);
+    if !cok { return err_msg(cerr), true; }
+
+    let rid = db.cat.tables[ti].next_row_id;
+    db.cat.tables[ti].next_row_id = rid + 1;
+    if db.cat.tables[ti].has_max_pk {
+        for c in cc {
+            if (db.cat.tables[ti].columns[c].flags & catalog::FLAG_PRIMARY_KEY) != 0
+                && db.cat.tables[ti].columns[c].col_type == catalog::COL_INT {
+                if row_vals[c].int_val > db.cat.tables[ti].max_int_pk {
+                    db.cat.tables[ti].max_int_pk = row_vals[c].int_val;
+                }
+            }
+        }
+    }
+    let xmin = if db.tm.active { db.tm.current_tx_id } else { 0 };
+    let tup = encode_tuple(xmin, rid, row_vals[0..cc], cc);
+    let rpage, rslot, hok = insert_row_heap(db, ti, tup[0..tup.len]);
+    if !hok { return err_msg("failed to insert row into heap page"), true; }
+    let bok = btree::insert(db.bp, db.dm, db.cat.tables[ti].index_root_page, rid, rpage, rslot);
+    if !bok { return err_msg("failed to update B+Tree index"), true; }
+    tx::push_undo(db.tm, tx::UndoEntry {
+        kind: tx::UNDO_INSERT,
+        tbl_idx: ti,
+        row_id: rid,
+        new_page: rpage,
+        new_slot: rslot,
+        old_page: 0,
+        old_slot: 0,
+    });
+    tx::log_op(db.tm, db.wm, wal::REC_INSERT, tup[0..tup.len]);
+    if !db.tm.active {
+        catalog::save(db.cat, db.bp, db.dm);
+        buffer::flush_all(db.bp, db.dm);
+        wal::sync(db.wm);
+    }
+    return ok_msg("INSERT 0 1", 1), true;
+}
+
+fn try_fast_pk_select(db: Database&, sql: const u8[:]) -> QueryResult, bool {
+    var pos: i64 = 0;
+    if !fp_eat_kw(sql, pos, "SELECT") { return err_msg(""), false; }
+    fp_skip_ws(sql, pos);
+    if pos >= sql.len { return err_msg(""), false; }
+
+    var select_all = false;
+    var proj_s: i64[16] = [0; 16];
+    var proj_e: i64[16] = [0; 16];
+    var proj_cnt: i64 = 0;
+    if sql[pos] == '*' {
+        select_all = true;
+        pos = pos + 1;
+    } else {
+        while true {
+            if proj_cnt >= 16 { return err_msg(""), false; }
+            let cs, ce, cok = fp_read_ident(sql, pos);
+            if !cok { return err_msg(""), false; }
+            proj_s[proj_cnt] = cs;
+            proj_e[proj_cnt] = ce;
+            proj_cnt = proj_cnt + 1;
+            fp_skip_ws(sql, pos);
+            if pos < sql.len && sql[pos] == ',' {
+                pos = pos + 1;
+                continue;
+            }
+            break;
+        }
+    }
+    if !fp_eat_kw(sql, pos, "FROM") { return err_msg(""), false; }
+    let t0, t1, tok = fp_read_ident(sql, pos);
+    if !tok { return err_msg(""), false; }
+    let ti = catalog::find_table(db.cat, sql[t0..t1]);
+    if ti < 0 { return err_msg(""), false; }
+    if !fp_eat_kw(sql, pos, "WHERE") { return err_msg(""), false; }
+    let w0, w1, wok = fp_read_ident(sql, pos);
+    if !wok { return err_msg(""), false; }
+    let pci = catalog::find_column(db.cat.tables[ti], sql[w0..w1]);
+    if pci < 0 { return err_msg(""), false; }
+    if (db.cat.tables[ti].columns[pci].flags & catalog::FLAG_PRIMARY_KEY) == 0 { return err_msg(""), false; }
+    if db.cat.tables[ti].columns[pci].col_type != catalog::COL_INT { return err_msg(""), false; }
+    fp_skip_ws(sql, pos);
+    if pos >= sql.len || sql[pos] != '=' { return err_msg(""), false; }
+    pos = pos + 1;
+    let key_val, kok = fp_read_int(sql, pos);
+    if !kok { return err_msg(""), false; }
+    fp_skip_ws(sql, pos);
+    if pos < sql.len && sql[pos] == ';' { pos = pos + 1; }
+    fp_skip_ws(sql, pos);
+    if pos != sql.len { return err_msg(""), false; }
+
+    // Resolve projected column indices.
+    let cc = db.cat.tables[ti].col_count;
+    var proj_idx: i64[16] = [0; 16];
+    var out_cnt: i64 = 0;
+    if select_all {
+        for c in cc { proj_idx[c] = c; }
+        out_cnt = cc;
+    } else {
+        for p in proj_cnt {
+            let ci = catalog::find_column(db.cat.tables[ti], sql[proj_s[p]..proj_e[p]]);
+            if ci < 0 { return err_msg(""), false; }
+            proj_idx[p] = ci;
+        }
+        out_cnt = proj_cnt;
+    }
+
+    var res = ok_msg("SELECT", 0);
+    res.col_count = out_cnt;
+    for p in out_cnt {
+        let col = db.cat.tables[ti].columns[proj_idx[p]];
+        res.col_names[p].len = catalog::copy_name(res.col_names[p].data[0..64], col.name[0..col.name_len]);
+        res.col_types[p] = col.col_type;
+    }
+
+    let rp, rs, found = btree::search(db.bp, db.dm, db.cat.tables[ti].index_root_page, key_val);
+    if !found {
+        return res, false; // let slow path confirm (in case row_id != pk_val)
+    }
+    let f, fok = buffer::fetch_page(db.bp, db.dm, rp);
+    if !fok { return res, false; }
+    let raw, rok = page::get_tuple(buffer::frame_slice(db.bp, f), rs as i64);
+    var matched = false;
+    var out_row = empty_row(0);
+    if rok {
+        let row, dok = decode_tuple_snap(raw, db.cat.tables[ti], db.read_snapshot_tx);
+        if dok && row.values[pci].kind == sql_ast::VAL_INT && row.values[pci].int_val == key_val {
+            out_row.row_id = row.row_id;
+            out_row.val_count = out_cnt;
+            for p in out_cnt { out_row.values[p] = row.values[proj_idx[p]]; }
+            matched = true;
+        }
+    }
+    buffer::unpin_page(db.bp, f, false);
+    if !matched {
+        // Distinguish MVCC-hidden / deleted PK from row_id != pk_val cleanly.
+        return res, false;
+    }
+    res.rows.push(out_row);
+    res.affected = 1;
+    return res, true;
+}
+
 fn execute_sql(db: Database&, sql: const u8[:]) -> QueryResult {
+    if sql.len > 6 {
+        let c0 = sql[0];
+        if c0 == 'S' || c0 == 's' {
+            let r, hit = try_fast_pk_select(db, sql);
+            if hit { return r; }
+        } else if c0 == 'I' || c0 == 'i' {
+            let r, hit = try_fast_insert(db, sql);
+            if hit { return r; }
+        }
+    }
     let st, err, ok = sql_parser::parse(sql);
     if !ok { return err_msg(err); }
     return execute_stmt(db, st);
