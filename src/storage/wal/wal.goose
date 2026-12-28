@@ -1,0 +1,125 @@
+// LlamaDB Storage — Write-Ahead Log (WAL)
+//
+// Append-only binary log file (<db_path>.wal) protected by per-record CRC32C.
+// Record layout:
+//   0..8    lsn          (u64, monotonically increasing)
+//   8..16   prev_lsn     (u64)
+//   16..24  tx_id        (u64)
+//   24..25  record_type  (u8)
+//   25..28  reserved     (3 bytes)
+//   28..32  payload_len  (u32)
+//   32..32+N payload     (bytes)
+//   32+N..+4 crc32c      (u32 over bytes 0..32+N)
+namespace wal;
+
+let HEADER_SIZE: i64 = 32;
+let TRAILER_SIZE: i64 = 4;
+
+let REC_BEGIN: u8 = 1;
+let REC_INSERT: u8 = 2;
+let REC_UPDATE: u8 = 3;
+let REC_DELETE: u8 = 4;
+let REC_COMMIT: u8 = 5;
+let REC_ABORT: u8 = 6;
+let REC_CHECKPOINT: u8 = 7;
+
+struct WalManager {
+    fd: i32,
+    next_lsn: u64,
+    write_offset: i64,
+    records_written: u64,
+    is_open: bool,
+}
+
+fn open(path: const u8[:]) -> WalManager, bool {
+    var wm = WalManager {
+        fd: -1,
+        next_lsn: 1,
+        write_offset: 0,
+        records_written: 0,
+        is_open: false,
+    };
+    let fd = pal_io::file_open(path, 1);
+    if fd < 0 { return wm, false; }
+    let sz = pal_io::file_size(fd);
+    if sz < 0 {
+        pal_io::file_close(fd);
+        return wm, false;
+    }
+    wm.fd = fd;
+    wm.write_offset = sz;
+    // Scan existing WAL records to recover next_lsn and validate integrity.
+    if sz > 0 {
+        var pos: i64 = 0;
+        var hdr: u8[32] = [0; 32];
+        while pos + HEADER_SIZE + TRAILER_SIZE <= sz {
+            let n = pal_io::file_pread(fd, hdr[0..HEADER_SIZE], pos);
+            if n != HEADER_SIZE { break; }
+            let rec_lsn = codec::get_u64le(hdr[0..HEADER_SIZE], 0);
+            let plen = codec::get_u32le(hdr[0..HEADER_SIZE], 28) as i64;
+            let rec_end = pos + HEADER_SIZE + plen + TRAILER_SIZE;
+            if plen < 0 || rec_end > sz { break; }
+            var rec_buf: u8[>..] = [];
+            for i in HEADER_SIZE { rec_buf.push(hdr[i]); }
+            if plen > 0 {
+                var ptmp: u8[>..] = [];
+                for _ in plen { ptmp.push(0); }
+                let pn = pal_io::file_pread(fd, ptmp[0..plen], pos + HEADER_SIZE);
+                if pn != plen { break; }
+                for i in plen { rec_buf.push(ptmp[i]); }
+            }
+            var tr: u8[4] = [0; 4];
+            let tn = pal_io::file_pread(fd, tr[0..4], pos + HEADER_SIZE + plen);
+            if tn != 4 { break; }
+            let stored_crc = codec::get_u32le(tr[0..4], 0);
+            let calc_crc = crc32c::compute(rec_buf[0..rec_buf.len]);
+            if stored_crc != calc_crc { break; }
+            if rec_lsn >= wm.next_lsn {
+                wm.next_lsn = rec_lsn + 1;
+            }
+            wm.records_written = wm.records_written + 1;
+            pos = rec_end;
+        }
+        wm.write_offset = pos;
+    }
+    wm.is_open = true;
+    return wm, true;
+}
+
+fn close(wm: WalManager&) {
+    if wm.is_open {
+        pal_io::file_sync(wm.fd);
+        pal_io::file_close(wm.fd);
+        wm.fd = -1;
+        wm.is_open = false;
+    }
+}
+
+fn append(wm: WalManager&, tx_id: u64, prev_lsn: u64, rec_type: u8, payload: const u8[:]) -> u64, bool {
+    if !wm.is_open { return 0, false; }
+    let lsn = wm.next_lsn;
+    let total = HEADER_SIZE + payload.len + TRAILER_SIZE;
+    var buf: u8[>..] = [];
+    for _ in total { buf.push(0); }
+    codec::put_u64le(buf[0..total], 0, lsn);
+    codec::put_u64le(buf[0..total], 8, prev_lsn);
+    codec::put_u64le(buf[0..total], 16, tx_id);
+    buf[24] = rec_type;
+    codec::put_u32le(buf[0..total], 28, payload.len as u32);
+    for i in payload.len {
+        buf[HEADER_SIZE + i] = payload[i];
+    }
+    let crc = crc32c::compute(buf[0..HEADER_SIZE + payload.len]);
+    codec::put_u32le(buf[0..total], HEADER_SIZE + payload.len, crc);
+    let written = pal_io::file_pwrite(wm.fd, buf[0..total], wm.write_offset);
+    if written != total { return 0, false; }
+    wm.next_lsn = lsn + 1;
+    wm.write_offset = wm.write_offset + total;
+    wm.records_written = wm.records_written + 1;
+    return lsn, true;
+}
+
+fn sync(wm: WalManager&) -> bool {
+    if !wm.is_open { return false; }
+    return pal_io::file_sync(wm.fd) == 0;
+}

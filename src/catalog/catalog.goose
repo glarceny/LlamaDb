@@ -1,0 +1,213 @@
+// LlamaDB System Catalog — Persistent table & schema metadata stored on disk.
+// Flat, zero-pointer structs (idiomatic Goose memory model).
+// Catalog root page is referenced directly by DiskManager.catalog_root_page.
+namespace catalog;
+
+let COL_INT: u8 = 1;
+let COL_TEXT: u8 = 2;
+let COL_BOOL: u8 = 3;
+
+let MAX_NAME: i64 = 64;
+let MAX_COLS: i64 = 16;
+let MAX_TABLES: i64 = 32;
+
+struct ColumnDef {
+    name: u8[64],
+    name_len: i64,
+    col_type: u8,
+}
+
+struct TableDef {
+    name: u8[64],
+    name_len: i64,
+    columns: ColumnDef[16],
+    col_count: i64,
+    heap_first_page: u64,
+    heap_last_page: u64,
+    index_root_page: u64,
+    next_row_id: i64,
+    dropped: bool,
+}
+
+struct Catalog {
+    tables: TableDef[32],
+    table_count: i64,
+}
+
+fn empty_col() -> ColumnDef {
+    return ColumnDef { name: [0; 64], name_len: 0, col_type: COL_INT };
+}
+
+fn empty_table() -> TableDef {
+    return TableDef {
+        name: [0; 64],
+        name_len: 0,
+        columns: [empty_col(); 16],
+        col_count: 0,
+        heap_first_page: 0,
+        heap_last_page: 0,
+        index_root_page: 0,
+        next_row_id: 1,
+        dropped: false,
+    };
+}
+
+fn create() -> Catalog {
+    return Catalog {
+        tables: [empty_table(); 32],
+        table_count: 0,
+    };
+}
+
+fn copy_name(dst: u8[:], src: const u8[:]) -> i64 {
+    var n = src.len;
+    if n > dst.len { n = dst.len; }
+    for i in n { dst[i] = src[i]; }
+    return n;
+}
+
+fn str_eq(a: const u8[:], b: const u8[:]) -> bool {
+    if a.len != b.len { return false; }
+    for i in a.len {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+fn lower_ascii(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { return c + 32; }
+    return c;
+}
+
+fn str_eq_ci(a: const u8[:], b: const u8[:]) -> bool {
+    if a.len != b.len { return false; }
+    for i in a.len {
+        if lower_ascii(a[i]) != lower_ascii(b[i]) { return false; }
+    }
+    return true;
+}
+
+fn find_table(cat: Catalog&, name: const u8[:]) -> i64 {
+    for i in cat.table_count {
+        if !cat.tables[i].dropped && str_eq_ci(cat.tables[i].name[0..cat.tables[i].name_len], name) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+fn find_column(tbl: TableDef&, name: const u8[:]) -> i64 {
+    for i in tbl.col_count {
+        if str_eq_ci(tbl.columns[i].name[0..tbl.columns[i].name_len], name) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+fn type_name(t: u8) -> const u8[:] {
+    if t == COL_INT { return "INT"; }
+    if t == COL_TEXT { return "TEXT"; }
+    if t == COL_BOOL { return "BOOL"; }
+    return "UNKNOWN";
+}
+
+// Serializes the catalog into catalog_root_page (8 KB META page).
+fn save(cat: Catalog&, bp: buffer::BufferPool&, dm: disk::DiskManager&) -> bool {
+    var payload: u8[>..] = [];
+    var active_count: u32 = 0;
+    for i in cat.table_count {
+        if !cat.tables[i].dropped { active_count = active_count + 1; }
+    }
+    var tmp4: u8[4] = [0; 4];
+    var tmp8: u8[8] = [0; 8];
+    codec::put_u32le(tmp4[0..4], 0, active_count);
+    for k in 4 { payload.push(tmp4[k]); }
+
+    for i in cat.table_count {
+        if cat.tables[i].dropped { continue; }
+        let nlen = cat.tables[i].name_len;
+        codec::put_u32le(tmp4[0..4], 0, nlen as u32);
+        for k in 4 { payload.push(tmp4[k]); }
+        for k in nlen { payload.push(cat.tables[i].name[k]); }
+
+        codec::put_u64le(tmp8[0..8], 0, cat.tables[i].heap_first_page);
+        for k in 8 { payload.push(tmp8[k]); }
+        codec::put_u64le(tmp8[0..8], 0, cat.tables[i].heap_last_page);
+        for k in 8 { payload.push(tmp8[k]); }
+        codec::put_u64le(tmp8[0..8], 0, cat.tables[i].index_root_page);
+        for k in 8 { payload.push(tmp8[k]); }
+        codec::put_u64le(tmp8[0..8], 0, cat.tables[i].next_row_id as! u64);
+        for k in 8 { payload.push(tmp8[k]); }
+
+        let ccount = cat.tables[i].col_count;
+        codec::put_u32le(tmp4[0..4], 0, ccount as u32);
+        for k in 4 { payload.push(tmp4[k]); }
+        for c in ccount {
+            let clen = cat.tables[i].columns[c].name_len;
+            codec::put_u32le(tmp4[0..4], 0, clen as u32);
+            for k in 4 { payload.push(tmp4[k]); }
+            for k in clen { payload.push(cat.tables[i].columns[c].name[k]); }
+            payload.push(cat.tables[i].columns[c].col_type);
+        }
+    }
+
+    if dm.catalog_root_page == 0 {
+        let f, pid, ok = buffer::new_page(bp, dm, page::TYPE_META);
+        if !ok { return false; }
+        dm.catalog_root_page = pid;
+        buffer::unpin_page(bp, f, true);
+        disk::flush_header(dm);
+    }
+
+    let f, ok = buffer::fetch_page(bp, dm, dm.catalog_root_page);
+    if !ok { return false; }
+    page::init(buffer::frame_slice(bp, f), dm.catalog_root_page, page::TYPE_META);
+    let _, iok = page::insert_tuple(buffer::frame_slice(bp, f), payload[0..payload.len]);
+    buffer::unpin_page(bp, f, true);
+    return iok;
+}
+
+fn load(bp: buffer::BufferPool&, dm: disk::DiskManager&) -> Catalog, bool {
+    var cat = create();
+    if dm.catalog_root_page == 0 {
+        return cat, true;
+    }
+    let f, ok = buffer::fetch_page(bp, dm, dm.catalog_root_page);
+    if !ok { return cat, false; }
+    let raw, tok = page::get_tuple(buffer::frame_slice(bp, f), 0);
+    if !tok || raw.len < 4 {
+        buffer::unpin_page(bp, f, false);
+        return cat, true;
+    }
+    var pos: i64 = 0;
+    let tcount = codec::get_u32le(raw, pos) as i64;
+    pos = pos + 4;
+    for _ in tcount {
+        if pos + 4 > raw.len || cat.table_count >= MAX_TABLES { break; }
+        let ti = cat.table_count;
+        let nlen = codec::get_u32le(raw, pos) as i64;
+        pos = pos + 4;
+        var tbl = empty_table();
+        tbl.name_len = copy_name(tbl.name[0..MAX_NAME], raw[pos..pos + nlen]);
+        pos = pos + nlen;
+        tbl.heap_first_page = codec::get_u64le(raw, pos); pos = pos + 8;
+        tbl.heap_last_page = codec::get_u64le(raw, pos); pos = pos + 8;
+        tbl.index_root_page = codec::get_u64le(raw, pos); pos = pos + 8;
+        tbl.next_row_id = codec::get_u64le(raw, pos) as! i64; pos = pos + 8;
+        let ccount = codec::get_u32le(raw, pos) as i64; pos = pos + 4;
+        for c in ccount {
+            let clen = codec::get_u32le(raw, pos) as i64; pos = pos + 4;
+            if c < MAX_COLS {
+                tbl.columns[c].name_len = copy_name(tbl.columns[c].name[0..MAX_NAME], raw[pos..pos + clen]);
+                tbl.columns[c].col_type = raw[pos + clen];
+                tbl.col_count = c + 1;
+            }
+            pos = pos + clen + 1;
+        }
+        cat.tables[ti] = tbl;
+        cat.table_count = ti + 1;
+    }
+    buffer::unpin_page(bp, f, false);
+    return cat, true;
+}
